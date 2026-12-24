@@ -96,6 +96,13 @@ for seed in range(40):
         no_final_newline=bool(rng.integers(2)),
     )
 
+def new_path(name: str) -> str:
+    "A dump not written before: Windows can't overwrite one that is still mapped"
+    new_path.count += 1
+    return os.path.join(TMP_DIR, f"{name}_{new_path.count}.lammpstrj")
+
+new_path.count = 0
+
 # Rows are read 64 at a time and numbers two at a time: every size around that, in the number
 # styles that pair, that never do, and mixed, with ids in order, shuffled, with gaps and absent.
 # Then one bad row, wherever it is, is the row named
@@ -109,7 +116,6 @@ def mixed(value: float) -> str:
     return ("%g", "%.17g", "%.3f", "%e", "%.0f", "%.8f")[int(abs(value) * 1e6) % 6] % value
 
 rng = np.random.default_rng(64)
-path = os.path.join(TMP_DIR, "batches.lammpstrj")
 for n in (1, 2, 3, 63, 64, 65, 127, 128, 129, 200):
     for style in ("%g", "%.8f", "%.17g", mixed):
         write = style if callable(style) else style.__mod__
@@ -117,6 +123,7 @@ for n in (1, 2, 3, 63, 64, 65, 127, 128, 129, 200):
         text = [[write(v) for v in row] for row in values]
         for ids in (np.arange(1, n + 1), rng.permutation(n) + 1, rng.permutation(n) * 3 + 5, None):
             lead = [""] * n if ids is None else [f"{i} " for i in ids]
+            path = new_path("batches")
             write_rows(path, ("" if ids is None else "id ") + "x y z q",
                        [lead[r] + " ".join(text[r]) for r in range(n)])
             order = np.arange(n) if ids is None else np.argsort(ids)
@@ -130,6 +137,7 @@ for n, bad in ((1, 0), (64, 63), (65, 64), (130, 0), (130, 63), (130, 64), (130,
     for fault in ("{} 1.5 2.5x 3.5", "{} 1.5 2.5", "{} 1.5 2.5 3.5 4.5", "{}.5 1.5 2.5 3.5"):
         rows = [f"{r + 1} 1.5 2.5 3.5" for r in range(n)]
         rows[bad] = fault.format(bad + 1)
+        path = new_path("batches")
         write_rows(path, "id x y z", rows)
         try:
             trajet.Universe(path, cache_index=False).trajectory.timeseries()
@@ -1523,10 +1531,10 @@ import itertools
 import pickle
 
 GROUP_NAMES = ("positions", "velocities", "forces")
-on_demand = os.path.join(TMP_DIR, "on_demand.lammpstrj")
 
-def write_groups(path: str, coords: str = "x y z ix iy iz", bad: str | None = None) -> None:
-    "5 frames; the last atom of frame 2 has a word in column bad"
+def write_groups(coords: str = "x y z ix iy iz", bad: str | None = None) -> str:
+    "The path of a dump of 5 frames; the last atom of frame 2 has a word in column bad"
+    path = new_path("on_demand")
     names = f"id {coords} vx vy vz fx fy fz c_pe".split()
     rng = np.random.default_rng(5)
     with open(path, "w") as f:
@@ -1545,7 +1553,9 @@ def write_groups(path: str, coords: str = "x y z ix iy iz", bad: str | None = No
         row = lines[at].split()
         row[names.index(bad)] = "oops"
         lines[at] = " ".join(row)
+        path = new_path("on_demand")
         open(path, "w").write("\n".join(lines))
+    return path
 
 def reads_of(reader) -> list:
     "What is parsed from now on, as (frame, groups)"
@@ -1561,7 +1571,7 @@ def reads_of(reader) -> list:
 for coords, options in (("x y z ix iy iz", {}), ("x y z", {'absolute_coordinates': True}),
                         ("x y z ix iy iz", {'unwrap_images': True}), ("xs ys zs", {}),
                         ("x y z", {'additional_columns': ["c_pe", "vx"]})):
-    write_groups(on_demand, coords)
+    on_demand = write_groups(coords)
     fresh = lambda path=on_demand: trajet.Universe(path, cache_index=False, **options).trajectory
     want = {'positions': fresh().timeseries(),
             'velocities': fresh().timeseries(columns="velocities"),
@@ -1581,8 +1591,8 @@ for coords, options in (("x y z ix iy iz", {}), ("x y z", {'absolute_coordinates
                         assert np.array_equal(ts.data["vx"], want['velocities'][ts.frame, :, 0])
                     assert ts._used == set(asked)
 
-write_groups(on_demand)
-opened_groups = lambda path=on_demand: trajet.Universe(path, cache_index=False).trajectory
+on_demand = write_groups()
+opened_groups = lambda path=None: trajet.Universe(path or on_demand, cache_index=False).trajectory
 first, vel = opened_groups().timeseries(), opened_groups().timeseries(columns="velocities")
 
 reader = opened_groups()
@@ -1642,7 +1652,7 @@ finally:
     gc.enable()
 
 # A bad number is an error when its group is asked for, and leaves the frame before whole
-write_groups(on_demand, bad="vz")
+on_demand = write_groups(bad="vz")
 for path in (on_demand, compressed_copies(on_demand)[0]):
     reader = opened_groups(path)
     assert len([ts.positions for ts in reader]) == 5
@@ -1664,7 +1674,7 @@ for path in (on_demand, compressed_copies(on_demand)[0]):
     assert np.array_equal(reader[3].velocities, opened_groups()[3].velocities)
 
 # Threads asking for different groups at once
-write_groups(on_demand)
+on_demand = write_groups()
 for _ in range(30):
     ts = opened_groups()[1]
     with ThreadPoolExecutor(6) as pool:
