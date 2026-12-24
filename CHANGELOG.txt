@@ -9,6 +9,7 @@ Speed
 - Looping over frames parses only what is used: ts.positions, ts.velocities and ts.forces are read when first asked for, and from then on at every frame. Alone, each goes straight into its array, with no copy. A loop over positions takes half the cycles on a dump with velocities
 - A number's digits are converted once: the point is slid out of its first 8 characters, where the digits before and after it were converted apart and joined. Parsing takes about a fifth fewer cycles on LAMMPS's default output and no more in any style measured, with the same bits
 - Rows are read 64 at a time, a column at a time, and two rows' numbers are converted together with SIMD when both are short, as LAMMPS prints them by default. Longer ones, of up to 16 characters as %.8f prints, have all their digits converted at once. A frame with anything wrong in it is read again a row at a time, so errors name the same row and column
+- Reading only some atoms looks each id up in a table of bits, where it was searched for, and parses the rows it picks in batches. Half the atoms took three times the cycles of all of them, and now take no more; one in ten takes about two thirds
 - Finding the frames of a large dump hands its pages back 4 MB at a time, not 1 MB: on many threads that could hold the threads up, for a second or more on some runs
 
 Errors

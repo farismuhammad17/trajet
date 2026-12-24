@@ -884,6 +884,20 @@ static ALWAYS_INLINE int read_column(const char** starts, int need, int rows, in
     return read_singles(token, need, rows, k, limit, parser, row);
 }
 
+/* The ids of a batch's rows; 0 if one does not parse. room: SHORT_ROOM bytes follow each */
+static ALWAYS_INLINE int batch_ids(const char** starts, int need, int rows, int id_col, int room,
+                                   const char* limit, int64_t* id) {
+    for (int r = 0; r < rows; r++) {
+        const char* token = starts[r * need + id_col];
+#if TJ_HAVE_SWAR
+        id[r] = room ? short_id(token) : 0;
+        if (likely(id[r])) continue;
+#endif
+        if (unlikely(!parse_i64_open(token, limit, &id[r]))) return 0;
+    }
+    return 1;
+}
+
 /*
 A frame's rows, BATCH at a time: where their values start, then their ids, then a column at
 a time. Anything wrong gives GIVE_UP, and the caller reads the frame again with read_rows,
@@ -927,14 +941,7 @@ static int read_batches(const tj_file* file, const tj_frame_t* frame, const acti
             for (int r = 0; r < rows; r++) at[r] = first + r;
         } else {
             int64_t* id = ids ? ids + first : at;
-            for (int r = 0; r < rows; r++) {
-                const char* token = starts[r * need + id_col];
-#if TJ_HAVE_SWAR
-                id[r] = room ? short_id(token) : 0;
-                if (likely(id[r])) continue;
-#endif
-                if (unlikely(!parse_i64_open(token, limit, &id[r]))) goto done;
-            }
+            if (unlikely(!batch_ids(starts, need, rows, id_col, room, limit, id))) goto done;
             uint64_t repeated = 0;
             for (int r = 0; r < rows; r++) {
                 if (ids) {
@@ -1199,7 +1206,136 @@ static int parse_row(const char** starts, int count, const int32_t* wanted, int 
     return count == total;
 }
 
-/* tj_read for only the atoms with these ascending ids; other rows are checked only for their id */
+/* 64 ids in a row: which are asked for, which were found, and how many are asked for before */
+typedef struct {
+    uint64_t asked;
+    uint64_t found;
+    int64_t  before;
+} id_block_t;
+
+/* The rows picked so far, up to BATCH, into out; 0 if a value does not parse */
+static ALWAYS_INLINE int read_picked(const char** starts, const int64_t* at, int rows,
+                                     const action_t* actions, int n_actions, int32_t n_cols,
+                                     const char* limit, uint8_t* parsers,
+                                     const convert_t* convert, double* out) {
+    double  parsed[BATCH][6];
+    double* row[BATCH];
+    for (int r = 0; r < rows; r++) row[r] = convert ? parsed[r] : out + at[r] * n_cols;
+
+    int room = limit - starts[rows * n_actions - 1] >= SHORT_ROOM;
+    uint8_t any = SINGLE;
+    for (int a = 0; a < n_actions; a++) {
+        if (!read_column(starts, n_actions, rows, a, actions[a].slot, limit,
+                         room ? &parsers[a] : &any, row)) return 0;
+    }
+    if (convert) {
+        for (int r = 0; r < rows; r++) real_position(parsed[r], convert, out + at[r] * 3);
+    }
+    return 1;
+}
+
+/*
+read_ids, BATCH rows at a time. An id's bit says whether it is asked for, with no search and no
+branch to guess wrong; the rows picked wait until there are BATCH to parse. GIVE_UP for
+anything wrong, and for ids too far apart to have a bit each.
+*/
+static int pick_batches(const tj_file* file, const tj_frame_t* frame, const action_t* actions,
+                        int n_actions, int total, int id_col, int32_t n_cols, const int64_t* ids,
+                        int64_t n_ids, const convert_t* convert, double* out) {
+    int64_t n = frame->n_atoms;
+    if (n_ids < 1 || n_ids > n || n_actions < 1) return GIVE_UP;
+    uint64_t low  = (uint64_t) ids[0];
+    uint64_t span = (uint64_t) ids[n_ids - 1] - low;    // Of the last id
+    if (span / 16 > (uint64_t) n) return GIVE_UP;
+
+    int need = actions[n_actions - 1].col + 1;
+    if (id_col >= need) need = id_col + 1;
+
+    size_t most = n < BATCH ? (size_t) n : BATCH;
+    const char** starts = malloc((most * (size_t) need + SCAN_SLACK) * sizeof(*starts));
+    const char** picked = malloc(2 * BATCH * (size_t) n_actions * sizeof(*picked));
+    id_block_t*  blocks = calloc((size_t) (span / 64 + 1), sizeof(*blocks));
+    uint8_t*     parsers = malloc((size_t) n_actions);
+    int err = GIVE_UP;
+    if (!starts || !picked || !blocks || !parsers) goto done;
+    memset(parsers, PAIRS, (size_t) n_actions);
+
+    for (int64_t s = 0; s < n_ids; s++) {
+        uint64_t bit = (uint64_t) ids[s] - low;
+        id_block_t* block = &blocks[bit / 64];
+        if (!block->asked) block->before = s;
+        block->asked |= 1ULL << (bit % 64);
+    }
+
+    scanner_t sc;
+    scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
+    const char* limit = file->data + frame->end;
+    int64_t at[2 * BATCH];      // Where in out each picked row goes
+    int64_t n_found = 0;
+    int waiting = 0;
+
+    for (int64_t first = 0; first < n; first += BATCH) {
+        int rows = n - first < BATCH ? (int) (n - first) : BATCH;
+
+        int wrong = 0;
+        for (int r = 0; r < rows; r++) wrong |= scan_row(&sc, starts + r * need, need) ^ total;
+        if (unlikely(wrong)) goto done;
+
+        int64_t id[BATCH];
+        int room = limit - starts[rows * need - 1] >= SHORT_ROOM;
+        if (unlikely(!batch_ids(starts, need, rows, id_col, room, limit, id))) goto done;
+
+        uint8_t hits[BATCH];
+        int n_hits = 0;
+        for (int r = 0; r < rows; r++) {
+            uint64_t bit = (uint64_t) id[r] - low;
+            int inside = bit <= span;
+            hits[n_hits] = (uint8_t) r;
+            n_hits += inside & (int) (blocks[inside ? bit / 64 : 0].asked >> (bit % 64));
+        }
+
+        uint64_t repeated = 0;
+        for (int h = 0; h < n_hits; h++) {
+            uint64_t bit = (uint64_t) id[hits[h]] - low;
+            uint64_t one = 1ULL << (bit % 64);
+            id_block_t* block = &blocks[bit / 64];
+            repeated |= block->found & one;
+            block->found |= one;
+
+            at[waiting + h] = block->before + __builtin_popcountll(block->asked & (one - 1));
+            const char** from = starts + hits[h] * need;
+            const char** to   = picked + (waiting + h) * n_actions;
+            for (int a = 0; a < n_actions; a++) to[a] = from[actions[a].col];
+        }
+        if (unlikely(repeated)) goto done;
+        n_found += n_hits;
+        waiting += n_hits;
+
+        if (waiting >= BATCH) {
+            if (!read_picked(picked, at, BATCH, actions, n_actions, n_cols, limit, parsers,
+                             convert, out)) goto done;
+            waiting -= BATCH;
+            memcpy(at, at + BATCH, (size_t) waiting * sizeof(*at));
+            memcpy(picked, picked + BATCH * n_actions,
+                   (size_t) (waiting * n_actions) * sizeof(*picked));
+        }
+    }
+    if (waiting && !read_picked(picked, at, waiting, actions, n_actions, n_cols, limit, parsers,
+                                convert, out)) goto done;
+    if (n_found == n_ids) err = TJ_OK;
+
+done:
+    free(parsers);
+    free(blocks);
+    free(picked);
+    free(starts);
+    return err;
+}
+
+/*
+tj_read for only the atoms with these ascending ids; other rows are checked only for their id.
+The loop here is the reference for pick_batches, and what finds the error in a bad frame.
+*/
 static int read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
                     const int64_t* ids, int64_t n_ids, double* out, int64_t* error_line,
                     convert_t* convert) {
@@ -1222,7 +1358,9 @@ static int read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t
 
     char* found = calloc((size_t) (n_ids > 0 ? n_ids : 1), 1);
     const char** starts = malloc((size_t) (total + SCAN_SLACK) * sizeof(*starts));
-    if (!found || !starts) {
+    action_t* actions = calloc((size_t) (n_cols + 1), sizeof(*actions));
+    if (!found || !starts || !actions) {
+        free(actions);
         free(found);
         free(starts);
         free(wanted);
@@ -1230,6 +1368,13 @@ static int read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t
     }
 
     map_range(file, frame->atoms_offset, frame->end);
+    int n_actions = plan_columns(wanted, total, id_col, 0, actions);
+    err = pick_batches(file, frame, actions, n_actions, total, id_col, n_cols, ids, n_ids,
+                       convert, out);
+    free(actions);
+    if (err != GIVE_UP) goto done;
+    err = TJ_OK;
+
     scanner_t sc;
     scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
     const char* limit = file->data + frame->end;
@@ -1263,6 +1408,8 @@ static int read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t
         if (err) *error_line = frame->atoms_line + r;
     }
     if (!err && n_found != n_ids) err = TJ_EMISSING;
+
+done:
     release_range(file, frame->offset, frame->end);
 
     free(starts);

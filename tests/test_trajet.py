@@ -1525,6 +1525,71 @@ for _ in range(50):
         got = list(pool.map(lambda _: reader.ts.positions.tobytes(), range(8)))
     assert got == [want] * 8
 
+# Atoms picked by id, in batches: the same as taking them from the whole frame, whatever the ids,
+# the order and the numbers, with errors in the rows asked for and in the others
+rng = np.random.default_rng(11)
+STYLES = ("{:.6g}", "{:.8f}", "{:.17g}", "{:.0f}")
+
+def write_picking(ids: np.ndarray, style: str, id_last: bool = False) -> list[str]:
+    global picking
+    picking = new_path("picking")
+    names = ["id", "x", "y", "z", "ix", "iy", "iz", "q"]
+    rows = []
+    for atom in ids:
+        row = [str(atom), *(style.format(v) for v in rng.normal(size=3) * 9),
+               *map(str, rng.integers(-2, 3, 3)), style.format(rng.normal())]
+        rows.append(" ".join(row[1:] + row[:1] if id_last else row))
+    write_rows(picking, " ".join(names[1:] + names[:1] if id_last else names), rows)
+    return rows
+
+def pick(ids: list, columns: list[str] = ["x", "z", "q"]) -> np.ndarray:
+    reader = trajet.Universe(picking, cache_index=False).trajectory
+    return reader.read_columns(0, columns, ids=np.array(ids, dtype=np.int64))
+
+for n in (1, 2, 63, 64, 65, 127, 128, 129, 400):
+    for ids in (np.arange(1, n + 1), np.arange(n) - n // 2, np.arange(n) * 15 + 10**9,
+                np.arange(n) * 10**6 + 3, np.unique(rng.integers(-n, 9 * n, n))):
+        for style in STYLES:
+            write_picking(rng.permutation(ids), style, id_last=n % 2 == 0)
+            for options in ({}, {'unwrap_images': True}, {'absolute_coordinates': True}):
+                reader = trajet.Universe(picking, cache_index=False, **options)
+                whole = reader.trajectory.timeseries()
+                table = reader.trajectory.read_columns(0, ["x", "z", "q"])
+                for share in (0.02, 0.5, 1.0):
+                    at = np.flatnonzero(rng.random(len(ids)) < share)
+                    got = reader.trajectory.timeseries(reader.atoms[at])
+                    assert got.tobytes() == whole[:, at].tobytes(), (n, style, options, share)
+                    got = reader.trajectory.read_columns(0, ["x", "z", "q"], ids=ids[at])
+                    assert got.tobytes() == table[at].tobytes(), (n, style, share)
+
+for bad in (0, 63, 64, 130, 199):
+    for column, asked_only in ((1, True), (0, False)):
+        rows = write_picking(np.arange(1, 201), "{:.6g}")
+        fields = rows[bad].split()
+        fields[column] += "x"
+        rows[bad] = " ".join(fields)
+        picking = new_path("picking")
+        write_rows(picking, "id x y z ix iy iz q", rows)
+        others = [k for k in range(1, 201) if k != bad + 1]
+        for ids, broken in ((others, not asked_only), (range(1, 201), True)):
+            try:
+                assert pick(ids).shape == (len(ids), 3) and not broken, (bad, column)
+            except trajet.TrajetError as e:
+                assert broken and f"line {bad + 10})" in str(e), (bad, column, e)
+
+# An id twice is an error only if it is asked for, as is one that is not there
+write_picking(np.array([*range(1, 101), 7]), "{:.6g}")
+assert pick([6, 8]).shape == (2, 3)
+for ids, text in (([6, 7, 8], "repeated"), ([6, 101], "not in this frame"),
+                  ([-2**61, 2**61], "not in this frame")):
+    try:
+        pick(ids)
+        raise AssertionError(f"ids {ids} were read")
+    except trajet.TrajetError as e:
+        assert text in str(e), e
+assert pick([]).shape == (0, 3)
+passed += 1
+
 # positions, velocities and forces are parsed when asked for, and from then on at every move
 import copy
 import itertools
