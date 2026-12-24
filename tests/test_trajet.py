@@ -96,6 +96,49 @@ for seed in range(40):
         no_final_newline=bool(rng.integers(2)),
     )
 
+# Rows are read 64 at a time and numbers two at a time: every size around that, in the number
+# styles that pair, that never do, and mixed, with ids in order, shuffled, with gaps and absent.
+# Then one bad row, wherever it is, is the row named
+def write_rows(path: str, header: str, rows: list[str]) -> None:
+    with open(path, "w") as f:
+        f.write(f"ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n{len(rows)}\n"
+                "ITEM: BOX BOUNDS pp pp pp\n0 50\n0 50\n0 50\n"
+                f"ITEM: ATOMS {header}\n" + "".join(row + "\n" for row in rows))
+
+def mixed(value: float) -> str:
+    return ("%g", "%.17g", "%.3f", "%e", "%.0f", "%.8f")[int(abs(value) * 1e6) % 6] % value
+
+rng = np.random.default_rng(64)
+path = os.path.join(TMP_DIR, "batches.lammpstrj")
+for n in (1, 2, 3, 63, 64, 65, 127, 128, 129, 200):
+    for style in ("%g", "%.17g", mixed):
+        write = style if callable(style) else style.__mod__
+        values = rng.normal(0, 1, (n, 4)) * [1, 10, 1000, 0.01]
+        text = [[write(v) for v in row] for row in values]
+        for ids in (np.arange(1, n + 1), rng.permutation(n) + 1, rng.permutation(n) * 3 + 5, None):
+            lead = [""] * n if ids is None else [f"{i} " for i in ids]
+            write_rows(path, ("" if ids is None else "id ") + "x y z q",
+                       [lead[r] + " ".join(text[r]) for r in range(n)])
+            order = np.arange(n) if ids is None else np.argsort(ids)
+            truth = np.array([[float(v) for v in row] for row in text])[order]
+            u = trajet.Universe(path, cache_index=False)
+            assert u.trajectory.timeseries(columns=["x", "y", "z", "q"])[0].tobytes() \
+                   == truth.tobytes(), (n, style)
+            assert u.trajectory.timeseries()[0].tobytes() == truth[:, :3].tobytes(), (n, style)
+
+for n, bad in ((1, 0), (64, 63), (65, 64), (130, 0), (130, 63), (130, 64), (130, 129)):
+    for fault in ("{} 1.5 2.5x 3.5", "{} 1.5 2.5", "{} 1.5 2.5 3.5 4.5", "{}.5 1.5 2.5 3.5"):
+        rows = [f"{r + 1} 1.5 2.5 3.5" for r in range(n)]
+        rows[bad] = fault.format(bad + 1)
+        write_rows(path, "id x y z", rows)
+        try:
+            trajet.Universe(path, cache_index=False).trajectory.timeseries()
+        except trajet.TrajetError as e:
+            assert f"line {bad + 10})" in str(e), (n, bad, fault, e)
+        else:
+            raise AssertionError((n, bad, fault))
+passed += 1
+
 # More columns named than the rows have, in the second frame
 path = os.path.join(TMP_DIR, "bad.lammpstrj")
 write_dump(path)

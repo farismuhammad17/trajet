@@ -40,6 +40,12 @@
     #define TJ_HAVE_SWAR    0
 #endif
 
+#if TJ_HAVE_SWAR && defined(__SSE2__)
+    #include <emmintrin.h>
+#elif TJ_HAVE_SWAR && defined(__ARM_NEON) && defined(__aarch64__)
+    #include <arm_neon.h>
+#endif
+
 #define MAX_DIGITS      19              // Significant digits a uint64_t always holds
 #define MAX_EXACT       (1ULL << 53)    // Largest mantissa a double holds exactly
 #define MAX_POW10       22              // Largest power of ten a double holds exactly
@@ -445,6 +451,94 @@ static ALWAYS_INLINE int short_f64(const char* token, double* value) {
     }
     *value = negative ? -v : v;
     return 1;
+}
+
+/* Two numbers' first 8 bytes, or what is made of them, side by side */
+typedef uint8_t  pair8_t  __attribute__((vector_size(16)));
+typedef uint16_t pair16_t __attribute__((vector_size(16)));
+typedef uint32_t pair32_t __attribute__((vector_size(16)));
+typedef uint64_t pair64_t __attribute__((vector_size(16)));
+typedef double   pairf_t  __attribute__((vector_size(16)));
+
+/* eight_digits of both */
+static ALWAYS_INLINE pair64_t pair_digits(pair64_t d) {
+    pair16_t twos = (pair16_t) d;
+    twos = (twos & 0xFF) * 10 + (twos >> 8);
+    twos = twos * (pair16_t) {100, 1, 100, 1, 100, 1, 100, 1};
+
+    pair32_t fours = (pair32_t) twos;
+    fours = (fours & 0xFFFF) + (fours >> 16);
+
+    // Each half is under 10^4, so 32-bit multiplies do; plain C may use slower 64-bit ones
+    pair64_t v = (pair64_t) fours;
+#if defined(__SSE2__)
+    return (pair64_t) _mm_mul_epu32((__m128i) v, _mm_set1_epi64x(10000)) + (v >> 32);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    return (pair64_t) vmlal_n_u32(vshrq_n_u64((uint64x2_t) v, 32), vmovn_u64((uint64x2_t) v),
+                                  10000);
+#else
+    return (v & 0xFFFFFFFF) * 10000 + (v >> 32);
+#endif
+}
+
+/* Both as doubles, for values under 2^52 */
+static ALWAYS_INLINE pairf_t pair_double(pair64_t v) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    return (pairf_t) vcvtq_f64_u64((uint64x2_t) v);
+#else
+    // SSE2 has no such conversion: v as the low bits of 2^52 + v, less 2^52
+    const pair64_t two52 = {0x4330000000000000ULL, 0x4330000000000000ULL};
+    return (pairf_t) (v | two52) - (pairf_t) two52;
+#endif
+}
+
+/*
+short_f64 for two tokens at once, when both are a maybe negative number of at most 8
+characters with a point, as %g mostly prints. 0 for anything else, good or bad. Each value
+is one division of two exact doubles, so correctly rounded: the same bits. Reads 10 bytes.
+
+    2.51164   digits 25116400, power 10000000: 25116400 / 10^7
+*/
+static ALWAYS_INLINE int pair_f64(const char* a, const char* b, double* value_a,
+                                  double* value_b) {
+    uint64_t minus_a = (*a == '-'), minus_b = (*b == '-');
+    a += minus_a;
+    b += minus_b;
+
+    uint64_t bytes_a, bytes_b;
+    memcpy(&bytes_a, a, 8);
+    memcpy(&bytes_b, b, 8);
+    pair64_t x = {bytes_a, bytes_b};
+    pair64_t t = x ^ ZEROS;
+
+    // Masks of whole bytes. The first byte that is no digit should be the point, and the
+    // second a separator; past the 8 bytes, end is 0
+    pair64_t other = (pair64_t) ((pair8_t) t > 9);
+    pair64_t whole = (other - 1) & ~other;
+    pair64_t upto  = (whole << 8) | 0xFF;
+    pair64_t point = upto & ~whole;
+    pair64_t rest  = other & ~upto;
+    pair64_t all   = (rest - 1) & ~rest;
+    pair64_t end   = ((all << 8) | 0xFF) & ~all;
+
+    pair8_t  c      = (pair8_t) x;
+    pair64_t points = (pair64_t) (c == '.');
+    pair64_t seps   = (pair64_t) ((c == ' ') | (c == '\n') | (c == '\t') | (c == '\r'));
+
+    // Not a point, not a separator, no digit before the point, none after it
+    pair64_t bad = (point & ~points) | (end & ~seps) | (point & 0xFF) | (end & (point << 8));
+    int ends = ((rest[0] != 0) | ((point[0] != 0) & is_sep(a[8])))
+             & ((rest[1] != 0) | ((point[1] != 0) & is_sep(b[8])));
+
+    pair64_t digits = ((t & whole) | ((t >> 8) & ~whole)) & (all >> 8);     // The point slid out
+    pair64_t power  = (point >> 8) & 0x0101010101010101ULL;                 // A 1 before it
+    pairf_t  v      = pair_double(pair_digits(digits)) / pair_double(pair_digits(power));
+
+    pair64_t signs = {minus_a << 63, minus_b << 63};
+    v = (pairf_t) ((pair64_t) v | signs);
+    *value_a = v[0];
+    *value_b = v[1];
+    return ends & ((bad[0] | bad[1]) == 0);
 }
 
 /* Up to 8 digits, maybe after a minus; 0 for anything else, which parse_i64_to decides */

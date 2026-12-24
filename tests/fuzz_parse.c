@@ -26,6 +26,7 @@ static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
 static int64_t  n_checked = 0;
 static int64_t  n_failed  = 0;
 static int64_t  n_short   = 0;
+static int64_t  n_paired  = 0;
 
 static uint64_t next_random(void) {
     rng_state ^= rng_state >> 12;
@@ -67,6 +68,39 @@ static const char* token_end(const char* s, const char* limit) {
     return s;
 }
 
+/* pair_f64 on the last token and this one, either way round: what it takes, parse_f64 gives */
+static void check_pair(const char* s, const char* token, const char* limit) {
+    static char last[1100];
+    static size_t last_size = 0;
+    size_t size = (size_t) (limit - token);
+
+    if (last_size >= SHORT_ROOM && size >= SHORT_ROOM) {
+        const char* ends[2]   = {last + last_size, limit};
+        const char* tokens[2] = {last, token};
+        for (int first = 0; first < 2; first++) {
+            double got[2] = {0.0, 0.0};
+            if (!pair_f64(tokens[first], tokens[!first], &got[0], &got[1])) continue;
+            n_paired++;
+            for (int k = 0; k < 2; k++) {
+                int i = k ? !first : first;
+                double want = 0.0;
+                int ok = parse_f64(tokens[i], token_end(tokens[i], ends[i]), &want);
+                if (!ok || memcmp(&got[k], &want, sizeof(double)) != 0) {
+                    const char* name = i ? s : "(the one before)";
+                    report("f64 pair", name, 1, ok, &got[k], &want);
+                }
+            }
+        }
+    }
+
+    // A pair needs two good ones, so those are mostly kept
+    double unused[2];
+    int good = size >= SHORT_ROOM && pair_f64(token, token, &unused[0], &unused[1]);
+    if (!good && below(16)) return;
+    memcpy(last, token, size);
+    last_size = size;
+}
+
 static void check_f64(const char* s) {
     size_t n = strlen(s);
     double got = 0.0, want = 0.0;
@@ -83,6 +117,7 @@ static void check_f64(const char* s) {
             double got_short;
             n_short += short_f64(buf, &got_short);
         }
+        check_pair(s, buf, limit);
         int ok_closed = parse_f64(buf, token_end(buf, limit), &got_closed);
         if (ok_open != ok_closed
             || (ok_open && memcmp(&got_open, &got_closed, sizeof(double)) != 0)) {
@@ -167,6 +202,18 @@ static void random_printed(char* buf) {
     const char* format = formats[below(12)];
     if (format[strlen(format) - 1] == 'f' && fabs(v) > 1e30) format = "%g";
     snprintf(buf, 400, format, v);
+}
+
+/* What pair_f64 takes, and what it only just refuses: up to 10 characters around a point */
+static void random_short(char* buf) {
+    static const char odd[] = "..-+e/:0 9";
+    size_t n = (size_t) (1 + below(10));
+    strcpy(buf, below(2) ? "-" : "");
+    append_digits(buf, (int) n);
+
+    char* first = buf + strlen(buf) - n;
+    first[below((int) n)] = '.';
+    if (below(8) == 0) first[below((int) n)] = odd[below((int) sizeof(odd) - 1)];
 }
 
 /* Edges of the fast path */
@@ -292,12 +339,14 @@ int main(int argc, char** argv) {
     }
 
     for (int64_t i = 0; i < count; i++) {
-        switch (below(6)) {
+        switch (below(8)) {
             case 0 : random_decimal(buf);   break;
             case 1 : random_printed(buf);   break;
             case 2 : random_boundary(buf);  break;
             case 3 : random_near_miss(buf); break;
             case 4 : random_eisel(buf);     break;
+            case 5 :
+            case 6 : random_short(buf);     break;
             default:
                 sprintf(buf, "%lld", (long long) next_random() >> below(64));
                 if (below(4) == 0) buf[0] = '-';
@@ -311,6 +360,7 @@ int main(int argc, char** argv) {
     for (int i = 2; i < argc; i++) check_file(argv[i]);
 
     printf("short_f64 took %lld tokens\n", (long long) n_short);
+    printf("pair_f64 took %lld pairs\n", (long long) n_paired);
     printf("Eisel-Lemire decided %lld tokens and gave %lld to strtod\n", el_decided, el_gave_up);
     printf("%lld checks, %lld mismatches\n", (long long) n_checked, (long long) n_failed);
     return n_failed ? 1 : 0;

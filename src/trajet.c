@@ -815,58 +815,157 @@ static int plan_columns(const int32_t* wanted, int total, int id_col, int with_i
     return n;
 }
 
-/*
-Every action of a row runs in file order and each failure overwrites err, so a row with
-several faults gives the same error however it is read.
+#define BATCH       64      // Rows read together
+#define MAX_MISSES  16      // Of a batch's 32 pairs: with more, a column stops pairing
 
-With direct, row goes to id - 1, guessing ids 1..N; anything else gives GIVE_UP and the
-caller reads the frame again the usual way.
+/*
+Column col of a batch's rows into slot k of each row; 0 if a value does not parse. starts
+has need per row. Two rows' numbers are converted at once while *paired, which a column of
+numbers that rarely fit pair_f64 clears; room says that it may read them.
 */
-static int read_rows(const tj_file* file, const tj_frame_t* frame, const action_t* actions,
-                     int n_actions, int total, int id_col, int32_t n_cols, int as_int,
-                     const convert_t* convert, int direct, void* out, int64_t* ids,
-                     int64_t* error_line) {
-    int64_t n = frame->n_atoms;
-    const char** starts = malloc((size_t) (total + SCAN_SLACK) * sizeof(*starts));
-    uint64_t* placed = direct ? calloc((size_t) (n / 64 + 1), sizeof(uint64_t)) : NULL;
-    if (!starts || (direct && !placed)) {
-        free(starts);
-        free(placed);
-        return TJ_ENOMEM;
+static ALWAYS_INLINE int read_column(const char** starts, int need, int rows, int col, int k,
+                                     const char* limit, int room, uint8_t* paired,
+                                     double* const* row) {
+    const char** token = starts + col;
+    int r = 0;
+#if TJ_HAVE_SWAR
+    if (room && *paired) {
+        int misses = 0;
+        for (; r + 1 < rows; r += 2, token += 2 * need) {
+            double* a = &row[r][k];
+            double* b = &row[r + 1][k];
+            if (likely(pair_f64(token[0], token[need], a, b))) continue;
+
+            misses++;
+            if (unlikely(!parse_f64_open(token[0], limit, a))) return 0;
+            if (unlikely(!parse_f64_open(token[need], limit, b))) return 0;
+        }
+        if (misses > MAX_MISSES) *paired = 0;
     }
+#else
+    (void) room;
+    (void) paired;
+#endif
+    for (; r < rows; r++, token += need) {
+        if (unlikely(!parse_f64_open(token[0], limit, &row[r][k]))) return 0;
+    }
+    return 1;
+}
+
+/*
+A frame's rows, BATCH at a time: where their values start, then their ids, then a column at
+a time. Anything wrong gives GIVE_UP, and the caller reads the frame again with read_rows,
+which finds the error. actions are without the id; id_col is -1 when ids are not needed.
+
+With ids, they go there. Without, a row goes to id - 1, guessing ids 1..N, and other ids
+give GIVE_UP too.
+*/
+static int read_batches(const tj_file* file, const tj_frame_t* frame, const action_t* actions,
+                        int n_actions, int total, int id_col, int32_t n_cols, int as_int,
+                        const convert_t* convert, void* out, int64_t* ids) {
+    int64_t n = frame->n_atoms;
+    int direct = id_col >= 0 && !ids;
+    int need = actions[n_actions - 1].col + 1;
+    if (id_col >= need) need = id_col + 1;
+
+    size_t most = n < BATCH ? (size_t) n : BATCH;
+    const char** starts = malloc((most * (size_t) need + SCAN_SLACK) * sizeof(*starts));
+    uint64_t* placed = direct ? calloc((size_t) (n / 64 + 1), sizeof(uint64_t)) : NULL;
+    uint8_t*  paired = malloc((size_t) n_actions);
+    int err = GIVE_UP;
+    if (!starts || !paired || (direct && !placed)) goto done;
+    memset(paired, 1, (size_t) n_actions);
 
     scanner_t sc;
     scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
     const char* limit = file->data + frame->end;   // Numbers may read ahead up to here
 
-    // Tokens past the last one read are only counted
-    int need = direct ? id_col + 1 : 0;
-    if (n_actions > 0 && actions[n_actions - 1].col >= need) need = actions[n_actions - 1].col + 1;
+    for (int64_t first = 0; first < n; first += BATCH) {
+        int rows = n - first < BATCH ? (int) (n - first) : BATCH;
 
-    int err = TJ_OK;
-    for (int64_t r = 0; r < n && !err; r++) {
-        int count = scan_row(&sc, starts, need);
-        int64_t at = r;
+        int wrong = 0;
+        for (int r = 0; r < rows; r++) wrong |= scan_row(&sc, starts + r * need, need) ^ total;
+        if (unlikely(wrong)) goto done;
 
-        if (direct) {
+        int64_t at[BATCH];
+        for (int r = 0; r < rows; r++) {
+            at[r] = first + r;
+            if (id_col < 0) continue;
+
             int64_t id;
-            if (count != total || !parse_i64_open(starts[id_col], limit, &id)
-                || id < 1 || id > n) {
-                err = GIVE_UP;
-                break;
+            if (unlikely(!parse_i64_open(starts[r * need + id_col], limit, &id))) goto done;
+            if (ids) {
+                ids[first + r] = id;
+                continue;
             }
-            at = id - 1;
-            uint64_t bit = 1ULL << (at & 63);
-            if (placed[at >> 6] & bit) {
-                err = GIVE_UP;
-                break;
-            }
-            placed[at >> 6] |= bit;
+            if (id < 1 || id > n) goto done;
+            at[r] = id - 1;
+            uint64_t bit = 1ULL << (at[r] & 63);
+            if (placed[at[r] >> 6] & bit) goto done;
+            placed[at[r] >> 6] |= bit;
         }
 
+        if (as_int) {
+            for (int a = 0; a < n_actions; a++) {
+                for (int r = 0; r < rows; r++) {
+                    int64_t* value = (int64_t*) out + at[r] * n_cols + actions[a].slot;
+                    const char* token = starts[r * need + actions[a].col];
+                    if (unlikely(!parse_i64_open(token, limit, value))) goto done;
+                }
+            }
+            continue;
+        }
+
+        double  parsed[BATCH][6];
+        double* row[BATCH];
+        for (int r = 0; r < rows; r++) {
+            row[r] = convert ? parsed[r] : (double*) out + at[r] * n_cols;
+        }
+        int room = limit - starts[rows * need - 1] >= SHORT_ROOM;
+        for (int a = 0; a < n_actions; a++) {
+            if (!read_column(starts, need, rows, actions[a].col, actions[a].slot, limit, room,
+                             &paired[a], row)) goto done;
+        }
+        if (convert) {
+            for (int r = 0; r < rows; r++) {
+                real_position(parsed[r], convert, (double*) out + at[r] * 3);
+            }
+        }
+    }
+    err = TJ_OK;
+
+done:
+    free(paired);
+    free(placed);
+    free(starts);
+    return err;
+}
+
+/*
+A row at a time: the reference for read_batches, and what finds the error in a bad frame.
+Every action of a row runs in file order and each failure overwrites err, so a row with
+several faults gives the same error however it is read.
+*/
+static int read_rows(const tj_file* file, const tj_frame_t* frame, const action_t* actions,
+                     int n_actions, int total, int32_t n_cols, int as_int,
+                     const convert_t* convert, void* out, int64_t* ids, int64_t* error_line) {
+    const char** starts = malloc((size_t) (total + SCAN_SLACK) * sizeof(*starts));
+    if (!starts) return TJ_ENOMEM;
+
+    scanner_t sc;
+    scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
+    const char* limit = file->data + frame->end;
+
+    // Tokens past the last one read are only counted
+    int need = n_actions > 0 ? actions[n_actions - 1].col + 1 : 0;
+
+    int err = TJ_OK;
+    for (int64_t r = 0; r < frame->n_atoms && !err; r++) {
+        int count = scan_row(&sc, starts, need);
+
         double parsed[6];
-        double*  row     = convert ? parsed : (double*) out + at * n_cols;
-        int64_t* int_row = (int64_t*) out + at * n_cols;
+        double*  row     = convert ? parsed : (double*) out + r * n_cols;
+        int64_t* int_row = (int64_t*) out + r * n_cols;
         int seen = count < total ? count : total;
 
         for (int a = 0; a < n_actions && actions[a].col < seen; a++) {
@@ -882,20 +981,18 @@ static int read_rows(const tj_file* file, const tj_frame_t* frame, const action_
             }
         }
         if (count != total) err = TJ_EROW;
-        if (!err && convert) real_position(parsed, convert, (double*) out + at * 3);
-
-        if (err && direct) err = GIVE_UP;
-        else if (err)      *error_line = frame->atoms_line + r;
+        if (!err && convert) real_position(parsed, convert, (double*) out + r * 3);
+        if (err) *error_line = frame->atoms_line + r;
     }
 
-    free(placed);
     free(starts);
     return err;
 }
 
 /*
 Columns cols of frame i, sorted by id when asked and possible. error_line is a parameter,
-not a field, so threads can share a file. Sorted reads first try placing rows by id.
+not a field, so threads can share a file. Sorted reads first try placing rows by id, and
+read_rows runs only when the batches give up.
 */
 static int read_frame(const tj_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
                       int sort, void* out, int64_t capacity_rows, int64_t* error_line,
@@ -927,11 +1024,11 @@ static int read_frame(const tj_file* file, int64_t i, const int32_t* cols, int32
 
     map_range(file, frame->atoms_offset, frame->end);
 
+    int n_actions = plan_columns(wanted, total, id_col, 0, actions);
     err = GIVE_UP;
-    if (by_id && n_cols > 0 && n > 1) {
-        int n_actions = plan_columns(wanted, total, id_col, 0, actions);
-        err = read_rows(file, frame, actions, n_actions, total, id_col, n_cols, as_int, convert,
-                        1, out, NULL, error_line);
+    if (by_id && n_actions > 0 && n > 1) {
+        err = read_batches(file, frame, actions, n_actions, total, id_col, n_cols, as_int,
+                           convert, out, NULL);
     }
 
     if (err == GIVE_UP) {
@@ -941,9 +1038,15 @@ static int read_frame(const tj_file* file, int64_t i, const int32_t* cols, int32
         if (by_id && !ids) {
             err = TJ_ENOMEM;
         } else {
-            int n_actions = plan_columns(wanted, total, id_col, by_id, actions);
-            err = read_rows(file, frame, actions, n_actions, total, id_col, n_cols, as_int,
-                            convert, 0, out, ids, error_line);
+            if (n_actions > 0) {
+                err = read_batches(file, frame, actions, n_actions, total, by_id ? id_col : -1,
+                                   n_cols, as_int, convert, out, ids);
+            }
+            if (err == GIVE_UP) {
+                n_actions = plan_columns(wanted, total, id_col, by_id, actions);
+                err = read_rows(file, frame, actions, n_actions, total, n_cols, as_int, convert,
+                                out, ids, error_line);
+            }
             if (!err && ids) err = sort_rows(out, n, out_cols, ids);
         }
         free(ids);

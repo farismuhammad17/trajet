@@ -7,6 +7,7 @@ Every column on every core
 
 Speed
 - A number's digits are converted once: the point is slid out of its first 8 characters, where the digits before and after it were converted apart and joined. Parsing takes about a fifth fewer cycles on LAMMPS's default output and no more in any style measured, with the same bits
+- Rows are read 64 at a time, a column at a time, and two rows' numbers are converted together with SIMD when both are short, as LAMMPS prints them by default. A frame with anything wrong in it is read again a row at a time, so errors name the same row and column
 - Finding the frames of a large dump hands its pages back 4 MB at a time, not 1 MB: on many threads that could hold the threads up, for a second or more on some runs
 
 Errors

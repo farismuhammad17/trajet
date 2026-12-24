@@ -30,6 +30,9 @@ Both give only where tokens start; the parsers find where they end.
 #endif
 #define SCAN_SLACK      8   // Slots past cap the SIMD scanner may write
 
+// gcc leaves the scanner out of the row loops otherwise, which costs about 5% of a read
+#define SCAN_INLINE     inline __attribute__((always_inline))
+
 static inline const char* line_end(const char* p, const char* end) {
     const char* newline = memchr(p, '\n', (size_t) (end - p));
     return newline ? newline : end;
@@ -158,7 +161,7 @@ static inline void classify(const char* p, uint64_t* sep, uint64_t* newline) {
 #endif
 
 /* Next block's bits; the last block is copied and padded with newlines */
-static int next_block(scanner_t* sc) {
+static SCAN_INLINE int next_block(scanner_t* sc) {
     if (sc->padded) return 0;
 
     uint64_t sep, newline;
@@ -205,7 +208,7 @@ static inline int take_starts(const char* block, uint64_t bits, const char** sta
 }
 
 /* A row's starts go out a block at a time: those before its newline, or the whole block */
-static int scan_row_simd(scanner_t* sc, const char** starts, int cap) {
+static SCAN_INLINE int scan_row_simd(scanner_t* sc, const char** starts, int cap) {
     int count = 0;
 
     while (1) {
