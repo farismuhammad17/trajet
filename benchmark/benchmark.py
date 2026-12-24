@@ -127,6 +127,7 @@ STYLES = {
 
 # Every library but trajet on one core, like "trajet, 1 thread"; read when mdapy and polars load
 ENVIRONMENT = {
+    'trajet-1':       {'TRAJET_NUM_THREADS': "1"},      # The index pass too, not only timeseries
     'mdapy':          {'MDAPY_NUM_THREADS': "1", 'POLARS_MAX_THREADS': "1"},
 }
 
@@ -163,13 +164,14 @@ def settle(timeout: float = 10.0) -> None:
             return
         last = now
 
-def resident_mb() -> float:
+def resident_mb(field: str = "VmRSS") -> float:
+    "VmRSS (now) or VmHWM (peak) of this process in MB; 0 off Linux"
     status = Path("/proc/self/status")
     if not status.exists():
         return 0.0
 
     for line in status.read_text().splitlines():
-        if line.startswith("VmRSS:"):
+        if line.startswith(field + ":"):
             return int(line.split()[1]) * 1024 / 1e6
     return 0.0
 
@@ -181,8 +183,8 @@ def cpu_and_peak() -> tuple[float, float]:
         return times.user + times.system, process.memory_info().peak_wset / 1e6
 
     usage = resource.getrusage(resource.RUSAGE_SELF)
-    # ru_maxrss is KiB on Linux, bytes on macOS
-    peak = usage.ru_maxrss / 1e6 if sys.platform == "darwin" else usage.ru_maxrss * 1024 / 1e6
+    # Not ru_maxrss on Linux: a new process can inherit its parent's. It is bytes on macOS
+    peak = usage.ru_maxrss / 1e6 if sys.platform == "darwin" else resident_mb("VmHWM")
     return usage.ru_utime + usage.ru_stime, peak
 
 def worker(library: str, dump: Path, out: Path | None) -> None:

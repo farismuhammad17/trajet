@@ -60,13 +60,14 @@ benchmark: $(LIB)
 
 profile:
 	@mkdir -p $(PROFILE_DIR)
-	$(CC) $(CFLAGS) -g -fno-inline -fno-omit-frame-pointer $(LDFLAGS) -o $(LIB) src/trajet.c
+	$(CC) $(CFLAGS) -g -fno-omit-frame-pointer $(LDFLAGS) -o $(LIB) src/trajet.c
 	perf record -g -o $(PROFILE_DIR)/perf.data -- \
 		$(PYTHON) benchmark/benchmark.py --worker $(PROFILE_LIB) $(PROFILE_DUMP) $(PROFILE_OUT)
 	perf report -i $(PROFILE_DIR)/perf.data --no-children -g none --stdio --percent-limit 0.5 \
 		> $(PROFILE_DIR)/profile.txt
 	rm -f $(PROFILE_OUT)
 	$(MAKE) -B $(LIB)
+	cat $(PROFILE_DIR)/profile.txt
 	@echo "wrote $(PROFILE_DIR)/profile.txt"
 
 # IPB = Instructions per byte

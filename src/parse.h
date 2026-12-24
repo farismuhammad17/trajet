@@ -347,14 +347,103 @@ static ALWAYS_INLINE int parse_f64_to(const char* token, const char* stop, int o
     return 1;
 }
 
+#if TJ_HAVE_SWAR
+
+#define SHORT_ROOM      40      // Bytes the short parsers may read from a token's start
+
+/*
+The numbers dumps are full of: up to 7 digits, then maybe a point and up to 16 more, then
+maybe an exponent, as in -0.839798 or 1.5e-05. No loops, and the value from the same steps as
+parse_f64_to, so the same bits. 0 for anything else, good or bad, which parse_f64_to decides.
+*/
+static ALWAYS_INLINE int short_f64(const char* token, double* value) {
+    int negative = (*token == '-');
+    const char* p = token + negative;
+
+    uint64_t mantissa, part;
+    int whole = digit_run(p, 8, &mantissa);
+    if (unlikely(whole == 0 || whole == 8)) return 0;
+    p += whole;
+
+    int fraction = 0;
+    if (*p == '.') {
+        p++;
+        fraction = digit_run(p, 8, &part);
+        if (unlikely(fraction == 0)) return 0;
+        mantissa = mantissa * pow10_u64[fraction] + part;
+        p += fraction;
+
+        if (likely(is_sep(*p))) {       // At most 15 digits: always exact
+            double v = (double) (int64_t) mantissa / pow10_exact[fraction];
+            *value = negative ? -v : v;
+            return 1;
+        }
+        if (fraction == 8) {
+            int more = digit_run(p, 8, &part);
+            if (more > 0) {
+                if (unlikely(whole + fraction + more > MAX_DIGITS)) return 0;
+                mantissa = mantissa * pow10_u64[more] + part;
+                fraction += more;
+                p += more;
+            }
+        }
+    }
+
+    int exponent = -fraction;
+    if (*p == 'e') {
+        int down = (p[1] == '-');
+        p += 1 + (down || p[1] == '+');
+        int run = digit_run(p, 8, &part);
+        if (unlikely(run == 0 || run > 3)) return 0;
+        exponent += down ? -(int) part : (int) part;
+        p += run;
+    }
+    if (unlikely(!is_sep(*p))) return 0;
+
+    double v = (double) (int64_t) mantissa;
+    if (unlikely(mantissa > MAX_EXACT || exponent < -MAX_POW10 || exponent > MAX_POW10)) {
+#if TJ_HAVE_EISEL_LEMIRE
+        if (mantissa != 0) return eisel_lemire(mantissa, exponent, negative, value);
+#else
+        return 0;
+#endif
+    } else {
+        v = exponent <= 0 ? v / pow10_exact[-exponent] : v * pow10_exact[exponent];
+    }
+    *value = negative ? -v : v;
+    return 1;
+}
+
+/* Up to 8 digits, maybe after a minus; 0 for anything else, which parse_i64_to decides */
+static ALWAYS_INLINE int short_i64(const char* token, int64_t* value) {
+    int negative = (*token == '-');
+    uint64_t v;
+    int run = digit_run(token + negative, 8, &v);
+    if (unlikely(run == 0 || !is_sep(token[negative + run]))) return 0;
+
+    *value = negative ? -(int64_t) v : (int64_t) v;
+    return 1;
+}
+
+#endif
+
 /* The token from token to token_end */
 static inline int parse_f64(const char* token, const char* token_end, double* value) {
     return parse_f64_to(token, token_end, 0, value);
 }
 
+/* Out of line, so the row loops hold only the short parser */
+static __attribute__((noinline)) int parse_f64_long(const char* token, const char* limit,
+                                                    double* value) {
+    return parse_f64_to(token, limit, 1, value);
+}
+
 /* The token at token, ending at its first separator; bytes up to limit may be read */
 static inline int parse_f64_open(const char* token, const char* limit, double* value) {
-    return parse_f64_to(token, limit, 1, value);
+#if TJ_HAVE_SWAR
+    if (likely(limit - token >= SHORT_ROOM && short_f64(token, value))) return 1;
+#endif
+    return parse_f64_long(token, limit, value);
 }
 
 /* Parses the integer token whole, exact for every int64, or fails on overflow; open as above */
@@ -403,9 +492,17 @@ static inline int parse_i64(const char* token, const char* token_end, int64_t* v
     return parse_i64_to(token, token_end, 0, value);
 }
 
+static __attribute__((noinline)) int parse_i64_long(const char* token, const char* limit,
+                                                    int64_t* value) {
+    return parse_i64_to(token, limit, 1, value);
+}
+
 /* The token at token, ending at its first separator; bytes up to limit may be read */
 static inline int parse_i64_open(const char* token, const char* limit, int64_t* value) {
-    return parse_i64_to(token, limit, 1, value);
+#if TJ_HAVE_SWAR
+    if (likely(limit - token >= SHORT_ROOM && short_i64(token, value))) return 1;
+#endif
+    return parse_i64_long(token, limit, value);
 }
 
 #endif

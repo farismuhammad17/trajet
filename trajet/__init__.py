@@ -6,4 +6,4 @@ from trajet.universe import AtomGroup, DataReader, DumpReader, Timestep, Topolog
 
 __all__ = ["Universe", "AtomGroup", "DumpReader", "DataReader", "Timestep", "TopologyGroup",
            "TrajetError"]
-__version__ = "1.2.0"
+__version__ = "1.3.0"

@@ -36,6 +36,8 @@ TJ_API tj_file*    tj_open           (const char* path, int* err);
 TJ_API tj_file*    tj_open_cached    (const char* path, const char* index_path, int* err);
 TJ_API tj_file*    tj_open_threads   (const char* path, const char* index_path, int threads,
                                       int* err);
+TJ_API tj_file*    tj_open_memory    (const char* data, int64_t size, int more, int* err);
+TJ_API int64_t     tj_indexed_end    (const tj_file* file, int64_t* lines);
 TJ_API void        tj_close          (tj_file* file);
 TJ_API int64_t     tj_nframes        (const tj_file* file);
 TJ_API int64_t     tj_ntruncated     (const tj_file* file);

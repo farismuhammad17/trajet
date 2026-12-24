@@ -1,37 +1,21 @@
-v1.2.0
+v1.3.0
 
-Renamed: lammpsx is now trajet
-- pip install trajet and import trajet; TrajetError, TRAJET_NUM_THREADS and TRAJET_SIMD replace the LAMMPSX names, and nothing else in the API changes
-- The C API's lx_ and LX_ prefixes are now tj_ and TJ_, in src/trajet.h and src/trajet.c
-- Saved indexes are now .NAME_trajet.idx; old .NAME_lammpsx.idx files are not read and can be deleted
-- The site is trajet.farismuhd.dev and the repository github.com/farismuhammad17/trajet; the DOI is unchanged
-- Every code file starts with an MIT license header (SPDX)
+Compressed dumps
+- gzip (.gz) and zstd (.zst) dumps are read as they are, found by their first bytes: trajet.Universe("run.lammpstrj.gz"), in lists, patterns and processor files too
+- Python only decompresses, chunk_size bytes at a time (64 KiB, or Universe(..., chunk_size=...)), into one buffer the C core indexes and parses in place, so values are the same as from the plain file; a frame cut off at the end of a chunk is carried into the next
+- Read front to back: iterating or one timeseries decompresses the file once, the next buffers ahead on a thread of their own; going back to an earlier frame starts over, and len(u.trajectory) before the end was reached reads on to it. Memory stays at a few buffers
+- A stream cut off mid-way, as a run still writing it leaves it, is read up to its last whole frame; corrupt data is an error
+- zstd uses Python 3.14's compression.zstd, else the zstandard package: pip install "trajet[zstd]"
+- Tests read every test dump, broken ones included, as gzip and zstd at chunk sizes down to one byte, and compare everything with the plain file
 
-Windows speed
-- Windows wheels get the SIMD scanner and SWAR digit reading: clang on Windows defines no __GNUC__, so every Windows wheel since 1.0.0 (x64 and ARM64) ran the scalar paths; values were always right, only slower
-- A test fails if a build on x86-64 or arm64 lacks the SIMD scanner, so a wheel can't lose it silently again
-- Windows prefetches each frame's pages before parsing (PrefetchVirtualMemory), as Linux does with MADV_POPULATE_READ
-- On Windows the index pass keeps the pages it read, so reading doesn't fault the whole file in a second time; Linux still drops them
-
-Speed, every platform
-- The index pass counts newlines 256 bytes at a time with vector adds instead of building bitmasks: about 5x fewer instructions to index a file
-- The row scanner builds its 64-byte masks with each CPU's own instructions (SSE2 movemask on x86-64, NEON pairwise adds on arm64) instead of one multiply per 8 bytes; other CPUs keep the multiply
-- Opening a dump reads it on every core: the newlines in each 64 KB block are counted on TRAJET_NUM_THREADS threads (else every core), and the index pass steps over atom rows by those counts, searching only the block where a frame ends; it finds exactly the frames the one-thread pass does, and a test checks both on dumps cut at random places
-- tj_open_threads(path, index_path, threads, &err) is the C entry for it; tj_open and tj_open_cached keep the one-thread pass. Linux and macOS builds link with -pthread
-- About 13% fewer instructions to read a whole file on one thread; values are unchanged, and the fuzzer checks every path against the scalar reference, with new newline-heavy inputs
-
-Fixes
-- The TJ_EBOX message no longer trips clang's string-concatenation warning
-- Windows wheels no longer carry the linker's import library (_trajet.lib), which ctypes never used
+Speed
+- A dump's first frame, and its atom ids, types and elements, are read when first asked for, not on opening, so a bad row in it is an error then; and text columns decode faster; compressed dumps still read all of them on opening, and a data file or second dump is still checked against the trajectory's ids then
+- Rows are scanned only up to the last column read, the rest just counted, and ordinary numbers (-0.839798, 1.5e-05) take a short path; anything else goes to the parser there was, with the same bits either way
 
 Benchmark
-- Runs on Windows: psutil (in the benchmark, dev and all extras, on Windows only) gives CPU time and peak memory where the resource module is missing, files are read and written as UTF-8, and --cold says it needs posix_fadvise (Linux)
-- trajet comes from this checkout when its core is built there, else from the installed package
+- Peak memory on Linux is the reading process's own (VmHWM): ru_maxrss could start at the benchmark's own peak, which hid the real figure of every library below it
+- "trajet, 1 thread" builds its index on one thread too
 
-Developer
-- scripts/wheels.sh runs the wheels workflow (every wheel, the sdist and fuzz) on a branch without making a release, waits for it, and can download the wheels
-- scripts/version.sh prints or sets the version in trajet/__init__.py, CITATION.cff and the changelog
-- scripts/check.sh runs the tests and the fuzzers with gcc and clang
-- scripts/release.sh squashes a branch that passed CI into one commit on main, after checking it is ready
-- scripts/make/ cross-compiles any of the eight wheels with zig, from any OS: one script per target, or all.sh; ziglang is in the dev and all extras
-- setup.py takes TRAJET_PLATFORM and TRAJET_WHEEL_TAG, to build for another system
+C API
+- tj_open_memory(data, size, more, &err) indexes a buffer in place; tj_indexed_end(file, &lines) says where its last whole frame ends
+- Page hints (prefetching, dropping pages) are only given for mapped files, never for a caller's memory

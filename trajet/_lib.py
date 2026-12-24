@@ -30,6 +30,13 @@ def load_library() -> ctypes.CDLL:
     lib.tj_open_cached.restype = ctypes.c_void_p
     lib.tj_open_cached.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
 
+    lib.tj_open_memory.restype = ctypes.c_void_p
+    lib.tj_open_memory.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int,
+                                   ctypes.POINTER(ctypes.c_int)]
+
+    lib.tj_indexed_end.restype = ctypes.c_int64
+    lib.tj_indexed_end.argtypes = [ctypes.c_void_p, c_i64p]
+
     lib.tj_open_threads.restype = ctypes.c_void_p
     lib.tj_open_threads.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int,
                                     ctypes.POINTER(ctypes.c_int)]

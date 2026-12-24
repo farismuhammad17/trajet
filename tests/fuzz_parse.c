@@ -25,6 +25,7 @@ static long long el_decided = 0, el_gave_up = 0;
 static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
 static int64_t  n_checked = 0;
 static int64_t  n_failed  = 0;
+static int64_t  n_short   = 0;
 
 static uint64_t next_random(void) {
     rng_state ^= rng_state >> 12;
@@ -54,7 +55,7 @@ static const char* with_tail(const char* s, size_t n, char* buf) {
     static const char tail_bytes[] = "0123456789012345678901234567890123456789 .eE+-\n\t\r";
     static const char separators[] = " \t\r\n";
     memcpy(buf, s, n);
-    int tail = below(17);
+    int tail = below(2) ? below(17) : SHORT_ROOM + below(24);   // With room for short_f64, too
     for (int k = 0; k < tail; k++) buf[n + k] = tail_bytes[below((int) sizeof(tail_bytes) - 1)];
     if (tail > 0 && below(2)) buf[n] = separators[below(4)];
     return buf + n + tail;
@@ -78,6 +79,10 @@ static void check_f64(const char* s) {
         const char* limit = with_tail(s, n, buf);
         double got_open = 0.0, got_closed = 0.0;
         int ok_open   = parse_f64_open(buf, limit, &got_open);
+        if (limit - buf >= SHORT_ROOM) {
+            double got_short;
+            n_short += short_f64(buf, &got_short);
+        }
         int ok_closed = parse_f64(buf, token_end(buf, limit), &got_closed);
         if (ok_open != ok_closed
             || (ok_open && memcmp(&got_open, &got_closed, sizeof(double)) != 0)) {
@@ -305,6 +310,7 @@ int main(int argc, char** argv) {
 
     for (int i = 2; i < argc; i++) check_file(argv[i]);
 
+    printf("short_f64 took %lld tokens\n", (long long) n_short);
     printf("Eisel-Lemire decided %lld tokens and gave %lld to strtod\n", el_decided, el_gave_up);
     printf("%lld checks, %lld mismatches\n", (long long) n_checked, (long long) n_failed);
     return n_failed ? 1 : 0;

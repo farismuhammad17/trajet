@@ -52,7 +52,7 @@ A run past `--timeout` (default 30 min) is stopped, listed under the plot instea
 
 Every library gets the same conditions, and trajet gets nothing the others do not:
 
-- **A fresh Python process for every single run**, started with the same environment (`TRAJET_NUM_THREADS` is removed, so "every core" means every core), except that mdapy is held to one thread (`MDAPY_NUM_THREADS=1`, `POLARS_MAX_THREADS=1`).
+- **A fresh Python process for every single run**, started with the same environment (`TRAJET_NUM_THREADS` is removed, so "every core" means every core), except that "trajet, 1 thread" (`TRAJET_NUM_THREADS=1`) and mdapy (`MDAPY_NUM_THREADS=1`, `POLARS_MAX_THREADS=1`) are held to one thread.
 - **The same file state before every run**: read once into the page cache, or with `--cold` dropped from it, so each run reads from disk.
 - **A quiet process when the clock starts.** Importing numpy starts one OpenBLAS thread per core that spins for a moment. A library that imports quickly (trajet) would start its read while those threads still burn CPU, and a slow import would hide it, so every run waits until no background thread uses the CPU before starting the clock.
 - **One warm-up round** of every library (`--warmup`), not counted in the median, so the CPU clock is up to speed for everyone; the first round ran 30-50% slower for every library without it. Its time is still shown, as "first run".

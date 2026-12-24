@@ -41,6 +41,7 @@ struct tj_file {
     int64_t     n_truncated;
     int64_t     error_line;
     int64_t     page_size;
+    int         mapped;     // 0 for memory from tj_open_memory, which page hints must not touch
 };
 
 typedef struct {
@@ -125,6 +126,7 @@ static int push_frame(tj_file* file, const tj_frame_t* frame) {
 
 /* Drops the frame's pages from this process; they stay in the page cache */
 static void release_range(const tj_file* file, int64_t start, int64_t end) {
+    if (!file->mapped) return;
     int64_t page = file->page_size;
     int64_t lo = (start + page - 1) / page * page;
     int64_t hi = (end == file->size) ? end : end / page * page;
@@ -133,6 +135,7 @@ static void release_range(const tj_file* file, int64_t start, int64_t end) {
 
 /* Maps a frame's pages in one call instead of one fault at a time */
 static void map_range(const tj_file* file, int64_t start, int64_t end) {
+    if (!file->mapped) return;
     int64_t page = file->page_size;
     int64_t lo = start / page * page;
     if (end > lo) fetch_pages(file->data + lo, end - lo);
@@ -479,6 +482,7 @@ tj_file* tj_open_threads(const char* path, const char* index_path, int threads, 
     file->data      = map_file(path, &stamp, &e);
     file->size      = stamp.size;
     file->page_size = page_size();
+    file->mapped    = 1;
     if (e) {
         *err = e;
         free(file);
@@ -499,9 +503,52 @@ tj_file* tj_open_threads(const char* path, const char* index_path, int threads, 
     return file;
 }
 
+/*
+Indexes size bytes at data, which stay the caller's and must outlive the handle. With more,
+the data goes on past the end (a stream read in pieces): only whole lines are indexed, and
+a frame cut off at the end is counted as truncated; tj_indexed_end says where it starts.
+*/
+tj_file* tj_open_memory(const char* data, int64_t size, int more, int* err) {
+    *err = TJ_OK;
+
+    tj_file* file = calloc(1, sizeof(*file));
+    if (!file) {
+        *err = TJ_ENOMEM;
+        return NULL;
+    }
+
+    if (more) {
+        while (size > 0 && data[size - 1] != '\n') size--;
+    }
+    file->data      = data;
+    file->size      = size;
+    file->page_size = page_size();
+
+    if (size > 0) {
+        int e = build_index(file, 1);
+        if (e) {
+            *err = e;
+            tj_close(file);
+            return NULL;
+        }
+    }
+    return file;
+}
+
+/* Bytes and lines up to the end of the last whole frame: where the next piece starts */
+int64_t tj_indexed_end(const tj_file* file, int64_t* lines) {
+    if (file->n_frames == 0) {
+        *lines = 0;
+        return 0;
+    }
+    const tj_frame_t* last = &file->frames[file->n_frames - 1];
+    *lines = last->atoms_line - 1 + last->n_atoms;
+    return last->end;
+}
+
 void tj_close(tj_file* file) {
     if (!file) return;
-    if (file->data) unmap_file(file->data, file->size);
+    if (file->mapped && file->data) unmap_file(file->data, file->size);
     free(file->frames);
     free(file);
 }
@@ -790,9 +837,13 @@ static int read_rows(const tj_file* file, const tj_frame_t* frame, const action_
     scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
     const char* limit = file->data + frame->end;   // Numbers may read ahead up to here
 
+    // Tokens past the last one read are only counted
+    int need = direct ? id_col + 1 : 0;
+    if (n_actions > 0 && actions[n_actions - 1].col >= need) need = actions[n_actions - 1].col + 1;
+
     int err = TJ_OK;
     for (int64_t r = 0; r < n && !err; r++) {
-        int count = scan_row(&sc, starts, total);
+        int count = scan_row(&sc, starts, need);
         int64_t at = r;
 
         if (direct) {
@@ -942,9 +993,11 @@ int tj_read_text(const tj_file* file, int64_t i, int32_t col, int sort, char* ou
     scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
     const char* limit = file->data + frame->end;
 
+    int need = (by_id && id_col > col ? id_col : col) + 1;
+
     int err = TJ_OK;
     for (int64_t r = 0; r < n && !err; r++) {
-        int count = scan_row(&sc, starts, total);
+        int count = scan_row(&sc, starts, need);
         if (count != total) {
             err = TJ_EROW;
         } else if (by_id && !parse_i64_open(starts[id_col], limit, &ids[r])) {
@@ -1032,8 +1085,13 @@ static int read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t
     const char* limit = file->data + frame->end;
     int64_t n_found = 0;
 
+    int need = id_col + 1;
+    for (int j = need; j < total; j++) {
+        if (wanted[j] >= 0) need = j + 1;
+    }
+
     for (int64_t r = 0; r < frame->n_atoms && !err; r++) {
-        int count = scan_row(&sc, starts, total);
+        int count = scan_row(&sc, starts, need);
         int64_t id;
 
         if (count <= id_col || !parse_i64_open(starts[id_col], limit, &id)) {

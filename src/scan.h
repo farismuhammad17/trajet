@@ -184,25 +184,21 @@ static int next_block(scanner_t* sc) {
 }
 
 /*
-The starts in bits go to starts[count...], in order. With room, they go 8 at a time, with
-no test per token, writing up to 7 slots past the last; starts holds cap + SCAN_SLACK.
+The first starts in bits go to starts[count...], in order, up to cap in all; the rest are
+only counted. They go 4 at a time, with no test per token, writing up to 3 slots past the
+last; starts holds cap + SCAN_SLACK.
 */
 static inline int take_starts(const char* block, uint64_t bits, const char** starts, int count,
                               int cap) {
     int n = __builtin_popcountll(bits);
+    int wanted = n < cap - count ? n : cap - count;     // Below 0 once the row has given cap
 
-    if (__builtin_expect(count + n <= cap, 1)) {
-        const char** out = starts + count;
-        for (int i = 0; i < n; i += 8) {
-            for (int j = 0; j < 8; j++) {
-                // The top bit makes ctz defined once bits runs out; those slots are spare
-                out[i + j] = block + __builtin_ctzll(bits | (1ULL << 63));
-                bits &= bits - 1;
-            }
-        }
-    } else {
-        for (int t = count; bits; t++, bits &= bits - 1) {
-            if (t < cap) starts[t] = block + __builtin_ctzll(bits);
+    const char** out = starts + count;
+    for (int i = 0; i < wanted; i += 4) {
+        for (int j = 0; j < 4; j++) {
+            // The top bit makes ctz defined once bits runs out; those slots are spare
+            out[i + j] = block + __builtin_ctzll(bits | (1ULL << 63));
+            bits &= bits - 1;
         }
     }
     return count + n;

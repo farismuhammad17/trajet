@@ -3,25 +3,29 @@
 #
 # Total Lost Samples: 0
 #
-# Samples: 15K of event 'armv8_pmuv3_0/cycles/Pu'
-# Event count (approx.): 6183951175
+# Samples: 16K of event 'armv8_pmuv3_0/cycles/Pu'
+# Event count (approx.): 3934026458
 #
-# Overhead  Command  Shared Object                                       Symbol                                 
-# ........  .......  ..................................................  .......................................
+# Overhead  Command  Shared Object                                       Symbol                                                                                                
+# ........  .......  ..................................................  ......................................................................................................
 #
-    20.83%  python3  _trajet.so                                          [.] parse_f64_open
-    15.98%  python3  _trajet.so                                          [.] read_digits
-    14.29%  python3  _trajet.so                                          [.] digit_run
-    12.56%  python3  _trajet.so                                          [.] take_starts
-    11.12%  python3  _trajet.so                                          [.] read_rows
-     3.49%  python3  _trajet.so                                          [.] parse_i64_open
-     3.03%  python3  _trajet.so                                          [.] scan_row_simd
-     2.82%  python3  _trajet.so                                          [.] classify
-     2.07%  python3  _trajet.so                                          [.] next_block
-     1.80%  python3  _trajet.so                                          [.] is_sep
-     1.70%  python3  _trajet.so                                          [.] mask64
-     0.81%  python3  _trajet.so                                          [.] at_end
-     0.72%  python3  _trajet.so                                          [.] newline_count
+    63.55%  python3  _trajet.so                                          [.] read_rows
+    13.33%  python3  libscipy_openblas64_-1b7162d6.so                    [.] blas_thread_server
+    11.07%  python3  _trajet.so                                          [.] scan_row_simd
+     6.14%  python3  _trajet.so                                          [.] count_blocks
+     0.51%  python3  python3.14                                          [.] _PyEval_EvalFrameDefault
+
+
+# Samples: 5K of event 'armv8_pmuv3_1/cycles/Pu'
+# Event count (approx.): 1242758910
+#
+# Overhead  Command  Shared Object                                       Symbol                                        
+# ........  .......  ..................................................  ..............................................
+#
+    61.54%  python3  _trajet.so                                          [.] read_rows
+    22.13%  python3  libscipy_openblas64_-1b7162d6.so                    [.] blas_thread_server
+    10.13%  python3  _trajet.so                                          [.] scan_row_simd
+     5.63%  python3  _trajet.so                                          [.] count_blocks
 
 
 #

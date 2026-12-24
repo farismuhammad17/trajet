@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import os
 import platform
+import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import numpy as np
 
@@ -645,11 +647,12 @@ def read_everything(path: str) -> list:
     seen = []
     try:
         u = trajet.Universe(path, cache_index=False)
+        n_frames = len(u.trajectory)    # A compressed dump finds a bad header only here
     except trajet.TrajetError as e:
         return [str(e)]
 
     reader = u.trajectory
-    for i in range(len(reader)):
+    for i in range(n_frames):
         columns = reader.columns(i)
         for names, dtype in ((columns, np.float64), (columns[:1], np.int64), (columns[::-1], np.float64)):
             try:
@@ -1188,5 +1191,313 @@ for cut in cuts:
     serial = frames_with_threads(big, 1)
     for threads in (2, 8):
         assert frames_with_threads(big, threads) == serial, (int(cut), threads)
+
+# gzip and zstd dumps read exactly as the plain ones, whatever the chunk size, as nearly every
+# chunk ends inside a line
+import gzip
+
+try:
+    from compression import zstd as zstd_module
+    zstd_compress = zstd_module.compress
+except ImportError:
+    try:
+        import zstandard
+        zstd_compress = zstandard.ZstdCompressor().compress
+    except ImportError:
+        zstd_compress = None
+
+from trajet.compressed import Ahead, CompressedDump
+
+def compressed_copies(path: str) -> list[str]:
+    raw = open(path, "rb").read()
+    copies = [path + ".gz"]
+    open(copies[0], "wb").write(gzip.compress(raw))
+    if zstd_compress:
+        copies.append(path + ".zst")
+        open(copies[1], "wb").write(zstd_compress(raw))
+    return copies
+
+def read_everything_chunked(path: str, chunk_size: int) -> list:
+    original = trajet.Universe.__init__.__kwdefaults__['chunk_size']
+    trajet.Universe.__init__.__kwdefaults__['chunk_size'] = chunk_size
+    try:
+        seen = read_everything(path)
+    finally:
+        trajet.Universe.__init__.__kwdefaults__['chunk_size'] = original
+    plain = path.rsplit(".", 1)[0]      # Messages name the file: the plain one's name
+    return [item.replace(path, plain) if isinstance(item, str) else item for item in seen]
+
+chunks = np.random.default_rng(11)
+for path in paths:
+    want = read_everything(path)
+    for copy in compressed_copies(path):
+        chunk = int(chunks.choice([1, 2, 7, 64, 333, 4096, 65536]))
+        assert read_everything_chunked(copy, chunk) == want, (path, copy, chunk)
+
+for case in range(2):
+    whole = os.path.join(TMP_DIR, f"whole_{case}.lammpstrj")
+    kw = {'additional_columns': True, 'unwrap_images': case == 1}
+    want = everything_of(whole, **kw)
+    for copy in compressed_copies(whole):
+        for chunk in (1, 100, 65536):
+            assert everything_of(copy, chunk_size=chunk, **kw) == want, (copy, chunk)
+
+        # Backwards starts over; forwards goes on
+        u = trajet.Universe(copy, chunk_size=50, cache_index=False)
+        plain = trajet.Universe(whole, cache_index=False)
+        for i in (3, 0, 2, 1, 3, 3, 0):
+            assert u.trajectory[i].positions.tobytes() == plain.trajectory[i].positions.tobytes()
+
+        # Several files: a pattern, a list mixing plain and compressed, processor files
+        folder = os.path.join(TMP_DIR, f"packed_{case}_{copy[-3:]}")
+        os.mkdir(folder)
+        for k, frame in enumerate(frames_of(whole)):
+            name = os.path.join(folder, f"dump.{k}.lammpstrj")
+            open(name, "w").write(frame)
+            if k % 2 == 0:
+                for made in compressed_copies(name):
+                    if not made.endswith(copy[-3:]):
+                        os.remove(made)
+                os.remove(name)
+        names = sorted(os.listdir(folder), key=lambda n: int(n.split(".")[1]))
+        assert everything_of([os.path.join(folder, n) for n in names], **kw) == want, copy
+
+shares = [split_frame(f, 3, rng) for f in frames_of(os.path.join(TMP_DIR, "origin_4.lammpstrj"))]
+packed = os.path.join(TMP_DIR, "packed_procs")
+os.mkdir(packed)
+for proc in range(3):
+    name = os.path.join(packed, f"o.{proc}")
+    open(name, "w").write("".join(share[proc] for share in shares))
+    if proc != 1:
+        made = compressed_copies(name)
+        os.remove(name)
+        os.rename(made[-1] if proc else made[0], name)       # One gzip, one zstd if there is zstd
+        for other in made:
+            if os.path.exists(other):
+                os.remove(other)
+mixed = trajet.Universe(os.path.join(packed, "o.%"), unwrap_images=True)
+whole = trajet.Universe(os.path.join(TMP_DIR, "origin_4.lammpstrj"), unwrap_images=True)
+assert mixed.trajectory.timeseries().tobytes() == whole.trajectory.timeseries().tobytes()
+
+# A data file and a compressed dump; a data file is never taken for a compressed dump
+small_copy = os.path.join(TMP_DIR, "small.lammpstrj")
+open(small_copy, "wb").write(open(SMALL_DUMP, "rb").read())
+small_gz = compressed_copies(small_copy)
+a = trajet.Universe(SMALL_DATA, small_gz[0])
+b = trajet.Universe(SMALL_DATA, SMALL_DUMP)
+assert a.trajectory.timeseries().tobytes() == b.trajectory.timeseries().tobytes()
+assert not trajet.universe.is_data_file(small_gz[0])
+
+# Members joined end to end, as cat a.gz b.gz makes
+joined = os.path.join(TMP_DIR, "joined.lammpstrj")
+frames = frames_of(os.path.join(TMP_DIR, "whole_0.lammpstrj"))
+open(joined, "w").write("".join(frames))
+open(joined + ".gz", "wb").write(b"".join(gzip.compress(f.encode()) for f in frames))
+assert read_everything_chunked(joined + ".gz", 97) == read_everything(joined)
+
+# Cut off mid-stream, as a run still writing it leaves it: whole frames read, the rest dropped
+packed = gzip.compress(open(joined, "rb").read())
+for cut in (len(packed) // 3, len(packed) // 2, len(packed) - 9):
+    cut_path = f"{joined}.{cut}"      # Windows can't overwrite a file still mapped
+    open(cut_path + ".gz", "wb").write(packed[:cut])
+    prefix = b""
+    with gzip.open(cut_path + ".gz") as cut_reader:
+        try:
+            while chunk_read := cut_reader.read1(1000):
+                prefix += chunk_read
+        except EOFError:
+            pass
+    assert len(prefix) > len(packed[:cut]), cut     # Text squeezes well: there is data to read
+    open(cut_path, "wb").write(prefix)
+    assert read_everything_chunked(cut_path + ".gz", 61) == read_everything(cut_path)
+    try:
+        got = trajet.Universe(cut_path + ".gz", cache_index=False).trajectory
+    except trajet.TrajetError:
+        continue    # No whole frame yet; the plain file said the same above
+    plain = trajet.Universe(cut_path, cache_index=False).trajectory
+    assert (len(got), got.truncated_frames) == (len(plain), plain.truncated_frames), cut
+
+# Corrupt data is an error, not frames
+broken = bytearray(packed)
+broken[len(broken) // 2] ^= 0xFF
+open(joined + ".bad.gz", "wb").write(bytes(broken))
+try:
+    trajet.Universe(joined + ".bad.gz").trajectory.timeseries()
+    raise AssertionError("a corrupt gzip dump was read")
+except trajet.TrajetError as e:
+    assert "could not be decompressed" in str(e), e
+
+# One pass over the stream reads all of it, with threads and without, and whatever is cut
+long_dump = os.path.join(TMP_DIR, "long.lammpstrj")
+write_dump(long_dump, n_frames=90, n_atoms=40, seed=5)
+plain = trajet.Universe(long_dump, cache_index=False).trajectory
+whole = plain.timeseries()
+opened = []
+real_open = CompressedDump._open
+CompressedDump._open = lambda self: opened.append(self.path) or real_open(self)
+saved_threads = os.environ.get("TRAJET_NUM_THREADS")
+try:
+    for cores in ("1", "4"):
+        os.environ["TRAJET_NUM_THREADS"] = cores
+        for copy in compressed_copies(long_dump):
+            for chunk in (50, 5000, 1 << 20):
+                def fresh():
+                    opened.clear()
+                    return trajet.Universe(copy, chunk_size=chunk).trajectory
+
+                t = fresh()
+                assert "uncounted" in repr(t) or t._files.counted
+                got = t.timeseries()
+                assert got.tobytes() == whole.tobytes() and got.flags.owndata
+                assert len(opened) == 1, (cores, chunk, opened)
+                assert len(t) == 90 and t.truncated_frames == 0 and len(opened) == 1
+                assert repr(t) == repr(plain).replace(repr(long_dump), repr(copy))
+
+                t = fresh()
+                assert [ts.positions.tobytes() for ts in t] == [f.tobytes() for f in whole]
+                assert len(opened) <= 2     # The second is the rewind to frame 0
+
+                for cut in (slice(3, 60, 7), slice(5, None, 3), slice(80, 500), slice(95, None),
+                            slice(-5, None), slice(None, None, -9), slice(20, 10), slice(0, 0)):
+                    assert fresh().timeseries(start=cut.start, stop=cut.stop, step=cut.step) \
+                        .tobytes() == whole[cut].tobytes(), cut
+                    assert [ts.frame for ts in fresh()[cut]] == list(range(90))[cut], cut
+                for order in ("fca", "afc", "caf"):
+                    assert np.array_equal(fresh().timeseries(order=order),
+                                          plain.timeseries(order=order)), order
+                out = np.empty_like(whole)
+                assert fresh().timeseries(out=out) is out and out.tobytes() == whole.tobytes()
+                assert fresh()[-1].positions.tobytes() == whole[-1].tobytes()
+                for bad in (90, -91):
+                    try:
+                        fresh()[bad]
+                        raise AssertionError("a frame past the end was read")
+                    except IndexError:
+                        pass
+
+                # Left half way: closing ends the thread, and nothing is read after it
+                t = fresh()
+                t[2]
+                stream = t._files.frames.stream
+                worker = stream._stream._thread if isinstance(stream._stream, Ahead) else None
+                assert cores == "4" or worker is None
+                t.close()
+                assert worker is None or not worker.is_alive()
+
+    # Left open when Python exits: no message, no hang
+    script = f"import trajet; u = trajet.Universe({long_dump + '.gz'!r}, chunk_size=50)"
+    ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60,
+                         cwd=Path(trajet.__file__).parents[1],
+                         env={**os.environ, 'TRAJET_NUM_THREADS': "4"})
+    assert (ran.returncode, ran.stderr) == (0, ""), ran.stderr
+
+    # A bad row in the middle is the error, not a bad header further on
+    os.environ["TRAJET_NUM_THREADS"] = "4"
+    frames = frames_of(long_dump)
+    rows = frames[40].split("\n")
+    rows[12] = "7 1 x y z"
+    frames[40] = "\n".join(rows)
+    frames[70] = frames[70].replace("NUMBER OF ATOMS", "NUMBER OF ATOMZ")
+    broken = os.path.join(TMP_DIR, "two_errors.lammpstrj")
+    open(broken, "w").write("".join(frames))
+    for chunk in (50, 5000, 1 << 20):
+        try:
+            trajet.Universe(compressed_copies(broken)[0], chunk_size=chunk).trajectory.timeseries()
+            raise AssertionError("a broken dump was read")
+        except trajet.TrajetError as e:
+            # A window as big as the file has the bad header in it
+            assert "frame 40" in str(e) or chunk == 1 << 20, (chunk, e)
+
+    # Many files share the buffers they keep, and hold no file open
+    folder = os.path.join(TMP_DIR, "many")
+    os.mkdir(folder)
+    for k, frame in enumerate(frames_of(long_dump)):
+        open(os.path.join(folder, f"d.{k}.gz"), "wb").write(gzip.compress(frame.encode()))
+    u = trajet.Universe(os.path.join(folder, "d.*.gz"))
+    assert u.trajectory.timeseries().tobytes() == whole.tobytes()
+    assert len(u.trajectory._files._recent) <= 4
+    assert all(stream._stream is None for stream in u.trajectory._files._streams)
+finally:
+    CompressedDump._open = real_open
+    os.environ.pop("TRAJET_NUM_THREADS")
+    if saved_threads is not None:
+        os.environ["TRAJET_NUM_THREADS"] = saved_threads
+
+try:
+    trajet.Universe(joined + ".gz", chunk_size=0)
+    raise AssertionError("chunk_size=0 accepted")
+except ValueError:
+    pass
+
+# A dump's ids, types and elements are read when first asked for, and are what they were
+from trajet.files import decode
+
+lazy = os.path.join(TMP_DIR, "lazy.lammpstrj")
+with open(lazy, "w") as f:
+    for step in range(3):
+        f.write(f"ITEM: TIMESTEP\n{step}\nITEM: NUMBER OF ATOMS\n4\nITEM: BOX BOUNDS pp pp pp\n"
+                "0 9\n0 9\n0 9\nITEM: ATOMS id element x y z type\n"
+                "7 Na 1 2 3 1\n3 O 4 5 6 long_type\n9 H 1 1 1 2\n5 C 2 2 2 1\n")
+
+u = trajet.Universe(lazy, cache_index=False)
+assert u._first == {} and u.atoms.n_atoms == len(u.atoms) == 4
+u.trajectory.timeseries()
+assert u._first == {}
+assert list(u.atoms.ids) == [3, 5, 7, 9] and list(u._first) == ["id"]
+assert list(u.atoms.types) == ["long_type", "1", "1", "2"] and u.atoms.types.dtype == "U9"
+assert list(u.atoms.elements) == ["O", "C", "Na", "H"]
+assert u.atoms.types is not None and u._types is u._types
+assert list(u.select_atoms("type 1").ids) == [5, 7]
+
+# So is frame 0 itself, whichever way it is asked for
+def frame_0(open_it, use) -> bytes:
+    reader = open_it()
+    assert reader._unread and reader.n_atoms == 4 and reader.frame == 0 and reader.dt == 1.0
+    ts = use(reader)
+    assert not reader._unread and ts is reader.ts and ts.frame == 0 and ts.n_atoms == 4
+    return ts.positions.tobytes()
+
+opened = lambda: trajet.Universe(lazy, cache_index=False).trajectory
+want = trajet.Universe(lazy, cache_index=False).trajectory[0].positions.tobytes()
+for use in (lambda r: r.ts, lambda r: r[0], lambda r: r.rewind(), lambda r: (r.close(), r.ts)[1],
+            lambda r: (r.timeseries(), r.ts)[1], lambda r: (list(r), r.ts)[1]):
+    assert frame_0(opened, use) == want
+assert opened().next().frame == 1
+u = trajet.Universe(lazy, cache_index=False)
+assert u.atoms.positions.tobytes() == want
+
+# Threads asking for it at once all see it whole
+from concurrent.futures import ThreadPoolExecutor
+for _ in range(50):
+    reader = opened()
+    with ThreadPoolExecutor(8) as pool:
+        got = list(pool.map(lambda _: reader.ts.positions.tobytes(), range(8)))
+    assert got == [want] * 8
+
+# What the header shows is still an error on opening
+try:
+    trajet.Universe(lazy, cache_index=False, unwrap_images=True)
+    raise AssertionError("unwrapping without image flags was accepted")
+except ValueError as e:
+    assert "image flag" in str(e), e
+
+# After closing, and from another frame, it is still frame 0's
+u = trajet.Universe(lazy, cache_index=False)
+u.trajectory[2]
+u.trajectory.close()
+assert list(u.atoms.ids) == [3, 5, 7, 9] and list(u.atoms.elements) == ["O", "C", "Na", "H"]
+
+# A compressed dump has them from the start: going back for them could cost a whole pass
+assert set(trajet.Universe(compressed_copies(lazy)[0])._first) == {"id", "type", "element"}
+v = trajet.Universe(lazy, compressed_copies(lazy)[0])
+assert list(v.atoms.types) == ["long_type", "1", "1", "2"]
+
+for values in ([], [b""], [b"", b""], [b"C", b"Na", b""], ["é".encode(), b"abc"], [b"12345678"],
+               [b"a" * 16, b"b"], [b"x\0y", b"z"], ["日本".encode()]):
+    for width in (16, 24):
+        raw = np.array(values, dtype=f"S{width}")
+        want = np.char.decode(raw, "utf-8")
+        got = decode(raw)
+        assert got.dtype == want.dtype and got.tolist() == want.tolist(), (values, got, want)
 
 print(f"all {passed} generated cases + error cases passed")

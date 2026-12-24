@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import ctypes
+import itertools
+import operator
 import os
 import re
+import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,10 +19,12 @@ import numpy as np
 
 from trajet._lib import TrajetError, check, lib
 from trajet.data import read_data
-from trajet.files import DumpFiles, default_threads, index_path, is_pattern
+from trajet.compressed import CHUNK_SIZE, compression
+from trajet.files import DumpFiles, default_threads, index_path, is_pattern, line_in
 
 TJ_SCALED = 1  # tj_read_positions flags
 TJ_SHIFT = 2
+GROW_FROM = 16  # Frames timeseries makes room for at first, when they are not counted
 
 # "auto" takes the first one a frame has
 COORDINATE_CONVENTIONS = {
@@ -156,7 +163,7 @@ class DumpReader:
     def __init__(self, filename, additional_columns: list[str] | bool | None = None,
                  dt: float = 1.0, lammps_coordinate_convention: str = "auto",
                  unwrap_images: bool = False, cache_index: bool = True,
-                 absolute_coordinates: bool = False):
+                 absolute_coordinates: bool = False, chunk_size: int = CHUNK_SIZE):
         if lammps_coordinate_convention not in ("auto", *COORDINATE_CONVENTIONS):
             raise ValueError(f"unknown lammps_coordinate_convention "
                              f"{lammps_coordinate_convention!r}")
@@ -167,13 +174,11 @@ class DumpReader:
         self.absolute_coordinates = absolute_coordinates
         self._text = {}
 
-        self._files = DumpFiles(filename, cache_index)
+        self._files = DumpFiles(filename, cache_index, chunk_size)
         self.filenames = self._files.filenames
         many = isinstance(filename, (list, tuple))
         self.filename = self.filenames[0] if many else os.fspath(filename)
-        self.n_frames = len(self._files.frames)
-        self.truncated_frames = self._files.truncated
-        if self.n_frames == 0:
+        if not self._files.has(0):
             raise TrajetError(f"no complete frames in {self.filename}")
 
         missing = [name for name in self._asked_columns() if name not in self.columns(0)]
@@ -181,17 +186,52 @@ class DumpReader:
             warnings.warn("Some of the additional columns are not present in the file, they "
                           f"will be ignored: {missing}")
 
-        self.ts = Timestep(dt)
-        self._read_frame(0)
-        self.n_atoms = self.ts.n_atoms
+        columns = self.columns(0)
+        self._image_columns(columns, self._coordinate_columns(columns)[1])      # Its error, now
+        self.n_atoms = self._frame_info(0)[1]
+
+        self._ts = Timestep(dt)
+        self._unread = True     # Frame 0 is read when first asked for: timeseries never does
+        self._first_read = threading.Lock()
+        self._reopen = lambda: DumpReader(filename, additional_columns, dt,
+                                          lammps_coordinate_convention, unwrap_images,
+                                          cache_index, absolute_coordinates, chunk_size)
+        if self.compressed:
+            # At hand now; later the stream would have to start over. A bad row is an error
+            # when the frame is asked for, as in a plain dump
+            with contextlib.suppress(TrajetError):
+                self._read_frame(0)
+
+    @property
+    def ts(self) -> Timestep:
+        "The current frame, 0 until another is read"
+        if self._unread:
+            with self._first_read:
+                if self._unread and self.closed:
+                    with self._reopen() as source:
+                        self._ts = source.ts
+                    self._unread = False
+                elif self._unread:
+                    self._read_frame(0)
+        return self._ts
+
+    @property
+    def n_frames(self) -> int:
+        "Of a compressed dump, known once its end is reached: asking earlier reads on to it"
+        return len(self._files.frames)
+
+    @property
+    def truncated_frames(self) -> int:
+        return self._files.truncated
 
     def __repr__(self):
-        return f"<DumpReader {self.filename!r} with {self.n_frames} frames of " \
+        frames = self.n_frames if self._files.counted else "uncounted"
+        return f"<DumpReader {self.filename!r} with {frames} frames of " \
                f"{self.n_atoms} atoms>"
 
     @property
     def dt(self) -> float:
-        return self.ts.dt
+        return self._ts.dt
 
     def __len__(self):
         return self.n_frames
@@ -210,8 +250,16 @@ class DumpReader:
             self._files.close()
 
     @property
+    def closed(self) -> bool:
+        return self._files.closed
+
+    @property
+    def compressed(self) -> bool:
+        return self._files.compressed
+
+    @property
     def frame(self) -> int:
-        return self.ts.frame
+        return max(self._ts.frame, 0)
 
     def columns(self, index: int) -> list[str]:
         return self._files.columns(index)
@@ -334,7 +382,7 @@ class DumpReader:
         if out is None:
             out = np.empty((rows, 3), dtype=np.float64)
 
-        handle, local = one
+        handle, local, first_line, _holder = self._files.locate(*one)
         col_indices = np.array([columns.index(name) for name in names], dtype=np.int32)
         error_line = ctypes.c_int64()
         flags = (TJ_SCALED if scaled else 0) | (TJ_SHIFT if shift else 0)
@@ -344,8 +392,8 @@ class DumpReader:
                                      out.shape[0], error_line)
         if code:
             try:
-                check(code, self._files.where(index, self._files.frames[index][0][0],
-                                              error_line.value))
+                check(code, self._files.where(index, one[0],
+                                              line_in(first_line, error_line.value)))
             except TrajetError as e:
                 raise self._name_column(index, names, np.dtype(np.float64), e) from None
 
@@ -389,7 +437,7 @@ class DumpReader:
         return IMAGE_COLUMNS if convention in ("unscaled", "scaled") else []
 
     def _read_frame(self, index: int) -> Timestep:
-        ts = self.ts
+        ts = self._ts
         step, n_atoms, box, triclinic = self._frame_info(index)
         columns = self.columns(index)
 
@@ -452,24 +500,38 @@ class DumpReader:
         for name in texts:
             ts.data[name] = self.read_text(index, name)
 
+        self._unread = False
         return ts
 
     def __getitem__(self, key: int | slice | list[int]):
         if isinstance(key, slice):
-            return self._iter_frames(range(*key.indices(self.n_frames)))
+            return self._iter_frames(self._indices(key))
         if not isinstance(key, (int, np.integer)):
             return self._iter_frames(list(key))
 
         i = int(key)
         if i < 0:
             i += self.n_frames
-        if not 0 <= i < self.n_frames:
+        if not self._files.has(i):
             raise IndexError(f"frame {key} out of range for {self.n_frames} frames")
 
         return self._read_frame(i)
 
     def __iter__(self):
-        return self._iter_frames(range(self.n_frames))
+        return self._iter_frames(self._indices(slice(None)))
+
+    def _indices(self, key: slice):
+        "A slice's frames: a range, or if they are not counted yet an iterator that finds them"
+        key.indices(0)      # Its errors
+        start, stop, step = (None if value is None else operator.index(value)
+                             for value in (key.start, key.stop, key.step))
+        backward = min(start or 0, stop or 0, step or 1) < 0
+        if self._files.counted or backward:
+            return range(*key.indices(self.n_frames))
+
+        start, step = start or 0, step or 1
+        indices = itertools.count(start, step) if stop is None else range(start, stop, step)
+        return itertools.takewhile(self._files.has, indices)
 
     def _iter_frames(self, indices):
         "Rewinds at the end, like MDAnalysis"
@@ -480,9 +542,9 @@ class DumpReader:
             self.rewind()
 
     def next(self) -> Timestep:
-        if self.ts.frame + 1 >= self.n_frames:
+        if not self._files.has(self.frame + 1):
             raise StopIteration
-        return self._read_frame(self.ts.frame + 1)
+        return self._read_frame(self.frame + 1)
 
     def rewind(self) -> Timestep:
         return self._read_frame(0)
@@ -511,30 +573,75 @@ class DumpReader:
                 if len(ids) == n_atoms and np.array_equal(ids, atomgroup.ids):
                     order_back = None
 
-        indices = range(*slice(start, stop, step).indices(self.n_frames))
         axes = ["fac".index(axis) for axis in order]
-        shape = tuple((len(indices), n_atoms, 3)[axis] for axis in axes)
+        indices = self._indices(slice(start, stop, step))
+        growing = not isinstance(indices, range)
+        if growing and (out is not None or axes[0] != 0):
+            indices = range(*slice(start, stop, step).indices(self.n_frames))
+            growing = False
 
+        room = GROW_FROM if growing else len(indices)
+        shape = tuple((room, n_atoms, 3)[axis] for axis in axes)
         if out is None:
             out = np.empty(shape, dtype=np.float64)
         elif out.shape != shape:
             raise ValueError(f"out must have shape {shape} for order {order!r}")
 
-        frames = np.transpose(out, np.argsort(axes))
+        def fill(k: int, index: int) -> None:
+            dest = np.transpose(out, np.argsort(axes))[k]
+            self._read_positions(index, dest, ids, order_back, every_id)
 
-        def fill(k: int) -> None:
-            self._read_positions(indices[k], frames[k], ids, order_back, every_id)
-
-        threads = min(threads, max(len(indices), 1))
-        if threads == 1:
-            for k in range(len(indices)):
-                fill(k)
+        if not growing:
+            self._fill(fill, enumerate(indices), min(threads, max(room, 1)))
             return out
 
-        with ThreadPoolExecutor(threads) as pool:
-            list(pool.map(fill, range(len(indices))))
-
+        # Not counted yet: room is doubled as frames turn up, and what is left given back
+        jobs, done = enumerate(indices), 0
+        while True:
+            done += self._fill(fill, itertools.islice(jobs, room - done), threads)
+            if done < room:
+                break
+            room *= 2
+            out.resize((room, *shape[1:]), refcheck=False)
+        out.resize((done, *shape[1:]), refcheck=False)
         return out
+
+    def _fill(self, fill, jobs, threads: int) -> int:
+        "Runs fill(k, index) for every job on that many threads; how many there were"
+        if threads == 1:
+            done = 0
+            for k, index in jobs:
+                fill(k, index)
+                done += 1
+            return done
+
+        with ThreadPoolExecutor(threads) as pool:
+            if not self._files.compressed:
+                return len(list(pool.map(lambda job: fill(*job), jobs)))
+
+            # Buffers are taken in order here and held until parsed: a thread that falls
+            # behind would find its own gone, and start the stream over
+            def held(_buffers: list, k: int, index: int) -> None:
+                fill(k, index)
+
+            running, done, error = collections.deque(), 0, None
+            while True:
+                try:
+                    k, index = next(jobs)
+                    running.append(pool.submit(held, self._files.hold(index), k, index))
+                except StopIteration:
+                    break
+                except TrajetError as e:    # After those of the frames before it
+                    error = e
+                    break
+                done += 1
+                if len(running) > threads:
+                    running.popleft().result()
+            for future in running:
+                future.result()
+            if error:
+                raise error
+            return done
 
     def _read_positions(self, index: int, dest: np.ndarray, ids: np.ndarray | None = None,
                         order_back: np.ndarray | None = None,
@@ -779,7 +886,7 @@ def is_data_file(path) -> bool:
     if isinstance(path, (list, tuple)):
         return False
     path = os.fspath(path)
-    if is_pattern(path) or not os.path.isfile(path):
+    if is_pattern(path) or not os.path.isfile(path) or compression(path):
         return False
     with open(path, "rb") as f:
         if f.readline().startswith(b"ITEM:"):
@@ -804,12 +911,17 @@ class Universe:
 
     Positions are shifted so the box starts at 0, as in MDAnalysis; absolute_coordinates=True
     keeps LAMMPS's own. atom_style takes a style name ("full") or MDAnalysis's fields.
+
+    Dumps compressed with gzip (.gz) or zstd (.zst) are read as they are, found by their first
+    bytes: Python decompresses chunk_size bytes at a time (64 KiB) into a buffer the C core
+    parses in place. They read front to back: going back to an earlier frame starts over, and
+    len(u.trajectory) before the end was reached reads on to it.
     """
 
     def __init__(self, *files, additional_columns: list[str] | bool | None = None,
                  dt: float = 1.0, lammps_coordinate_convention: str = "auto",
                  unwrap_images: bool = False, cache_index: bool = True,
-                 absolute_coordinates: bool = False,
+                 absolute_coordinates: bool = False, chunk_size: int = CHUNK_SIZE,
                  atom_style: str | None = None, topology_format: str | None = None,
                  format: str | None = None):
         if not files:
@@ -826,17 +938,17 @@ class Universe:
         options = {'additional_columns': additional_columns, 'dt': dt,
                    'lammps_coordinate_convention': lammps_coordinate_convention,
                    'unwrap_images': unwrap_images, 'cache_index': cache_index,
-                   'absolute_coordinates': absolute_coordinates}
+                   'absolute_coordinates': absolute_coordinates, 'chunk_size': chunk_size}
         is_data = topology_format == "DATA" or (topology_format is None and is_data_file(topology))
 
         self.filename = os.fspath(topology) if not isinstance(topology, (list, tuple)) \
             else os.fspath(topology[0])
-        self._resids = self._charges = self._masses = self._elements = None
+        self._resids = self._charges = self._masses = None
         self._connections = {}
 
         if is_data:
             data = read_data(self.filename, atom_style)
-            self._ids, self._types = data['ids'], data['types']
+            self._first = {'id': data['ids'], 'type': data['types'], 'element': None}
             self._resids, self._charges, self._masses = data['resids'], data['charges'], \
                 data['masses']
             self._connections = {name: TopologyGroup(*data[name])
@@ -847,26 +959,53 @@ class Universe:
                 self.trajectory = DataReader(self.filename, data, dt, unwrap_images)
         else:
             self.trajectory = DumpReader(coordinates or topology, **options)
-            source = self.trajectory
+            self._first = {}
+            self._reopen = lambda: DumpReader(topology, cache_index=cache_index,
+                                              chunk_size=chunk_size)
             if coordinates:
-                source = DumpReader(topology, cache_index=cache_index)
-            self._ids, self._types, self._elements = dump_topology(source)
-            if source is not self.trajectory:
-                source.close()
+                with self._reopen() as source:
+                    self._first = {name: first_column(source, name) for name in FIRST_COLUMNS}
+            elif self.trajectory.compressed:
+                # Frame 0 is at hand now; later it could mean decompressing up to here again
+                for name in FIRST_COLUMNS:
+                    with contextlib.suppress(TrajetError):      # Raised when asked for
+                        self._first[name] = first_column(self.trajectory, name)
 
         if coordinates and isinstance(self.trajectory, DumpReader):
-            ids, _, elements = dump_topology(self.trajectory)
+            ids = first_column(self.trajectory, "id")
             if not np.array_equal(ids, self._ids):
                 raise ValueError(f"the topology has {len(self._ids)} atoms and the first frame of "
                                  f"the trajectory {len(ids)}, or other ids: they must be the "
                                  f"same atoms")
             if self._elements is None:
-                self._elements = elements
+                self._first['element'] = first_column(self.trajectory, "element")
 
-        self._every_index = np.arange(len(self._ids))
+        self._every_index = np.arange(self.trajectory.n_atoms)
 
     def __repr__(self):
         return f"<Universe with {self.atoms.n_atoms} atoms>"
+
+    def _first_column(self, name: str) -> np.ndarray | None:
+        "A dump's ids, types or elements, read when first asked for: many scripts never do"
+        if name not in self._first:
+            if self.trajectory.closed:
+                with self._reopen() as source:
+                    self._first[name] = first_column(source, name)
+            else:
+                self._first[name] = first_column(self.trajectory, name)
+        return self._first[name]
+
+    @property
+    def _ids(self) -> np.ndarray:
+        return self._first_column("id")
+
+    @property
+    def _types(self) -> np.ndarray | None:
+        return self._first_column("type")
+
+    @property
+    def _elements(self) -> np.ndarray | None:
+        return self._first_column("element")
 
     @property
     def atoms(self) -> AtomGroup:
@@ -892,12 +1031,13 @@ class Universe:
     def impropers(self) -> TopologyGroup | None:
         return self._connections.get("impropers")
 
-def dump_topology(reader: DumpReader) -> tuple:
-    "ids, types and elements of the first frame, sorted by id; no id column numbers 1, 2, ..."
-    columns = reader.columns(0)
-    ids = np.arange(1, reader._frame_info(0)[1] + 1, dtype=np.int64)
-    if "id" in columns:
-        ids = reader.read_columns(0, ["id"], dtype=np.int64)[:, 0]
-    types = reader.read_text(0, "type") if "type" in columns else None
-    elements = reader.read_text(0, "element") if "element" in columns else None
-    return ids, types, elements
+FIRST_COLUMNS = ("id", "type", "element")
+
+def first_column(reader: DumpReader, name: str) -> np.ndarray | None:
+    "One of FIRST_COLUMNS in frame 0, sorted by id; no id column numbers 1, 2, ..."
+    present = name in reader.columns(0)
+    if name == "id":
+        if not present:
+            return np.arange(1, reader._frame_info(0)[1] + 1, dtype=np.int64)
+        return reader.read_columns(0, ["id"], dtype=np.int64)[:, 0]
+    return reader.read_text(0, name) if present else None

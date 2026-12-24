@@ -31,7 +31,8 @@ classifiers = [
 
 [project.optional-dependencies]
 mdanalysis = ["MDAnalysis>=2.0"]
-test = ["MDAnalysis>=2.0"]
+zstd = ["zstandard>=0.22; python_version < '3.14'"]
+test = ["MDAnalysis>=2.0", "zstandard>=0.22; python_version < '3.14'"]
 benchmark = [
     "MDAnalysis>=2.0", "ase>=3.22", "ovito>=3.9", "matplotlib>=3.5",
     "mdapy>=2.2; python_version >= '3.12'",
@@ -41,13 +42,13 @@ dev = [
     "MDAnalysis>=2.0", "ase>=3.22", "ovito>=3.9", "matplotlib>=3.5",
     "mdapy>=2.2; python_version >= '3.12'",
     "psutil>=5.9; sys_platform == 'win32'",
-    "lammps", "build", "ziglang>=0.13",
+    "lammps", "build", "ziglang>=0.13", "zstandard>=0.22; python_version < '3.14'",
 ]
 all = [
     "MDAnalysis>=2.0", "ase>=3.22", "ovito>=3.9", "matplotlib>=3.5",
     "mdapy>=2.2; python_version >= '3.12'",
     "psutil>=5.9; sys_platform == 'win32'",
-    "lammps", "build", "ziglang>=0.13",
+    "lammps", "build", "ziglang>=0.13", "zstandard>=0.22; python_version < '3.14'",
 ]
 
 [project.urls]
