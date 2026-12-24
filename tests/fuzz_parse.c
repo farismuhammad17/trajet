@@ -27,6 +27,7 @@ static int64_t  n_checked = 0;
 static int64_t  n_failed  = 0;
 static int64_t  n_short   = 0;
 static int64_t  n_paired  = 0;
+static int64_t  n_wide    = 0;
 
 static uint64_t next_random(void) {
     rng_state ^= rng_state >> 12;
@@ -118,6 +119,16 @@ static void check_f64(const char* s) {
             n_short += short_f64(buf, &got_short);
         }
         check_pair(s, buf, limit);
+
+        double got_wide = 0.0;
+        if (limit - buf >= SHORT_ROOM && wide_f64(buf, &got_wide)) {
+            n_wide++;
+            double want_wide = 0.0;
+            int ok_wide = parse_f64(buf, token_end(buf, limit), &want_wide);
+            if (!ok_wide || memcmp(&got_wide, &want_wide, sizeof(double)) != 0) {
+                report("f64 wide", s, 1, ok_wide, &got_wide, &want_wide);
+            }
+        }
         int ok_closed = parse_f64(buf, token_end(buf, limit), &got_closed);
         if (ok_open != ok_closed
             || (ok_open && memcmp(&got_open, &got_closed, sizeof(double)) != 0)) {
@@ -149,6 +160,10 @@ static void check_i64(const char* s) {
         int ok_closed = parse_i64(buf, token_end(buf, limit), &got_closed);
         if (ok_open != ok_closed || (ok_open && got_open != got_closed)) {
             report("i64 open", s, ok_open, ok_closed, &got_open, &got_closed);
+        }
+        int64_t id = limit - buf >= SHORT_ROOM ? short_id(buf) : 0;
+        if (id && (!ok_closed || id != got_closed)) {
+            report("i64 id", s, 1, ok_closed, &id, &got_closed);
         }
     }
 
@@ -204,10 +219,10 @@ static void random_printed(char* buf) {
     snprintf(buf, 400, format, v);
 }
 
-/* What pair_f64 takes, and what it only just refuses: up to 10 characters around a point */
+/* What pair_f64 and wide_f64 take, and what they only just refuse: digits around a point */
 static void random_short(char* buf) {
     static const char odd[] = "..-+e/:0 9";
-    size_t n = (size_t) (1 + below(10));
+    size_t n = (size_t) (1 + below(below(2) ? 10 : 18));
     strcpy(buf, below(2) ? "-" : "");
     append_digits(buf, (int) n);
 
@@ -361,6 +376,7 @@ int main(int argc, char** argv) {
 
     printf("short_f64 took %lld tokens\n", (long long) n_short);
     printf("pair_f64 took %lld pairs\n", (long long) n_paired);
+    printf("wide_f64 took %lld tokens\n", (long long) n_wide);
     printf("Eisel-Lemire decided %lld tokens and gave %lld to strtod\n", el_decided, el_gave_up);
     printf("%lld checks, %lld mismatches\n", (long long) n_checked, (long long) n_failed);
     return n_failed ? 1 : 0;

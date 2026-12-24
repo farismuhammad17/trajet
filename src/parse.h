@@ -541,6 +541,84 @@ static ALWAYS_INLINE int pair_f64(const char* a, const char* b, double* value_a,
     return ends & ((bad[0] | bad[1]) == 0);
 }
 
+#if defined(__SSE2__) || (defined(__ARM_NEON) && defined(__aarch64__))
+
+// The 16 bytes from leading + 16 - n are 0xFF in the first n
+static const uint8_t leading[32] = {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+};
+
+static ALWAYS_INLINE pair8_t first_bytes(int n) {
+    pair8_t mask;
+    memcpy(&mask, leading + 16 - n, 16);
+    return mask;
+}
+
+/*
+short_f64 for one maybe negative number of at most 16 characters with a point, as 12.17652817:
+its digits are converted together, 8 in each half. 0 for anything else, good or bad. One
+division of two exact doubles, so the same bits. Reads 18 bytes.
+*/
+static ALWAYS_INLINE int wide_f64(const char* token, double* value) {
+    int negative = (*token == '-');
+    const char* p = token + negative;
+
+    pair8_t t;
+    memcpy(&t, p, 16);
+    t ^= '0';
+    pair8_t other = (pair8_t) (t > 9);
+
+    // The first two bytes that are no digits: the point, and the end if it is among the 16
+#if defined(__SSE2__)
+    uint32_t bits = (uint32_t) _mm_movemask_epi8((__m128i) other);
+    int whole = __builtin_ctz(bits | 0x8000);
+    bits &= bits - 1;
+    int end = __builtin_ctz(bits | 0x10000);
+    pair8_t moved = (pair8_t) _mm_slli_si128((__m128i) t, 1);
+#else
+    uint8x8_t nibbles = vshrn_n_u16((uint16x8_t) other, 4);     // 4 bits for each byte
+    uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(nibbles), 0) & 0x8888888888888888ULL;
+    int whole = __builtin_ctzll(bits | (1ULL << 63)) >> 2;
+    bits &= bits - 1;
+    int end = bits ? __builtin_ctzll(bits) >> 2 : 16;
+    pair8_t moved = (pair8_t) vextq_u8(vdupq_n_u8(0), (uint8x16_t) t, 15);
+#endif
+    if (unlikely(p[whole] != '.' || whole == 0 || end - whole < 2 || !is_sep(p[end]))) return 0;
+
+    // The digits before the point go over it, so 15 follow a 0: always exact
+    pair8_t front  = first_bytes(whole + 1);
+    pair8_t digits = ((moved & front) | (t & ~front)) & first_bytes(end);
+    pair64_t halves = pair_digits((pair64_t) digits);
+    int64_t mantissa = (int64_t) (halves[0] * 100000000 + halves[1]);
+
+    double v = (double) mantissa / pow10_exact[15 - whole];
+    *value = negative ? -v : v;
+    return 1;
+}
+
+#else
+
+static inline int wide_f64(const char* token, double* value) {
+    (void) token;
+    (void) value;
+    return 0;
+}
+
+#endif
+
+/* An id of at most 7 digits; 0 for anything else, and for 0. Reads 8 bytes. */
+static ALWAYS_INLINE int64_t short_id(const char* token) {
+    uint64_t x;
+    memcpy(&x, token, 8);
+    uint64_t t     = x ^ ZEROS;
+    uint64_t flags = not_digits(t);
+    if (unlikely(!flags)) return 0;
+
+    int bits = __builtin_ctzll(flags) & 56;     // 8 for each digit
+    if (unlikely(bits == 0 || !is_sep((char) (x >> bits)))) return 0;
+    return (int64_t) eight_digits(t << (64 - bits));
+}
+
 /* Up to 8 digits, maybe after a minus; 0 for anything else, which parse_i64_to decides */
 static ALWAYS_INLINE int short_i64(const char* token, int64_t* value) {
     int negative = (*token == '-');

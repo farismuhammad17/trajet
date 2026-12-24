@@ -816,40 +816,72 @@ static int plan_columns(const int32_t* wanted, int total, int id_col, int with_i
 }
 
 #define BATCH       64      // Rows read together
-#define MAX_MISSES  16      // Of a batch's 32 pairs: with more, a column stops pairing
+#define MAX_MISSES  (BATCH / 4)     // Pairs that may miss before a column changes parser
 
-/*
-Column col of a batch's rows into slot k of each row; 0 if a value does not parse. starts
-has need per row. Two rows' numbers are converted at once while *paired, which a column of
-numbers that rarely fit pair_f64 clears; room says that it may read them.
-*/
-static ALWAYS_INLINE int read_column(const char** starts, int need, int rows, int col, int k,
-                                     const char* limit, int room, uint8_t* paired,
-                                     double* const* row) {
-    const char** token = starts + col;
+// How a column's numbers are parsed: two at once, one of up to 16 characters, or any one
+enum {PAIRS, WIDE, SINGLE};
+
+/* A number that did not pair, or of a column that pairs too rarely */
+static __attribute__((noinline)) int parse_f64_wide(const char* token, const char* limit,
+                                                    double* value) {
+#if TJ_HAVE_SWAR
+    if (likely(wide_f64(token, value))) return 1;
+#endif
+    return parse_f64_open(token, limit, value);
+}
+
+/* The rest of read_column, for the columns whose numbers do not pair */
+static __attribute__((noinline)) int read_singles(const char** token, int need, int rows, int k,
+                                                  const char* limit, uint8_t* parser,
+                                                  double* const* row) {
     int r = 0;
 #if TJ_HAVE_SWAR
-    if (room && *paired) {
+    if (*parser == WIDE) {
         int misses = 0;
-        for (; r + 1 < rows; r += 2, token += 2 * need) {
-            double* a = &row[r][k];
-            double* b = &row[r + 1][k];
-            if (likely(pair_f64(token[0], token[need], a, b))) continue;
-
+        for (; r < rows; r++, token += need) {
+            if (likely(wide_f64(token[0], &row[r][k]))) continue;
             misses++;
-            if (unlikely(!parse_f64_open(token[0], limit, a))) return 0;
-            if (unlikely(!parse_f64_open(token[need], limit, b))) return 0;
+            if (unlikely(!parse_f64_open(token[0], limit, &row[r][k]))) return 0;
         }
-        if (misses > MAX_MISSES) *paired = 0;
+        if (misses > MAX_MISSES) *parser = SINGLE;
     }
-#else
-    (void) room;
-    (void) paired;
 #endif
     for (; r < rows; r++, token += need) {
         if (unlikely(!parse_f64_open(token[0], limit, &row[r][k]))) return 0;
     }
     return 1;
+}
+
+/*
+Column col of a batch's rows into slot k of each row; 0 if a value does not parse. starts
+has need per row. *parser starts as PAIRS, and moves on when too many numbers miss. Pairs
+that miss are parsed after the others, so the loop has no branch to guess wrong.
+*/
+static ALWAYS_INLINE int read_column(const char** starts, int need, int rows, int col, int k,
+                                     const char* limit, uint8_t* parser, double* const* row) {
+    const char** token = starts + col;
+#if TJ_HAVE_SWAR
+    if (*parser == PAIRS) {
+        uint8_t missed[BATCH / 2];
+        int misses = 0;
+        int r = 0;
+        for (; r + 1 < rows; r += 2) {
+            const char** pair = token + r * need;
+            missed[misses] = (uint8_t) r;
+            misses += !pair_f64(pair[0], pair[need], &row[r][k], &row[r + 1][k]);
+        }
+        if (misses > MAX_MISSES) *parser = WIDE;
+
+        for (int m = 0; m < misses; m++) {
+            int a = missed[m];
+            const char** pair = token + a * need;
+            if (unlikely(!parse_f64_wide(pair[0], limit, &row[a][k]))) return 0;
+            if (unlikely(!parse_f64_wide(pair[need], limit, &row[a + 1][k]))) return 0;
+        }
+        return r == rows || parse_f64_wide(token[r * need], limit, &row[r][k]);
+    }
+#endif
+    return read_singles(token, need, rows, k, limit, parser, row);
 }
 
 /*
@@ -871,10 +903,10 @@ static int read_batches(const tj_file* file, const tj_frame_t* frame, const acti
     size_t most = n < BATCH ? (size_t) n : BATCH;
     const char** starts = malloc((most * (size_t) need + SCAN_SLACK) * sizeof(*starts));
     uint64_t* placed = direct ? calloc((size_t) (n / 64 + 1), sizeof(uint64_t)) : NULL;
-    uint8_t*  paired = malloc((size_t) n_actions);
+    uint8_t* parsers = malloc((size_t) n_actions);
     int err = GIVE_UP;
-    if (!starts || !paired || (direct && !placed)) goto done;
-    memset(paired, 1, (size_t) n_actions);
+    if (!starts || !parsers || (direct && !placed)) goto done;
+    memset(parsers, PAIRS, (size_t) n_actions);
 
     scanner_t sc;
     scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
@@ -887,22 +919,35 @@ static int read_batches(const tj_file* file, const tj_frame_t* frame, const acti
         for (int r = 0; r < rows; r++) wrong |= scan_row(&sc, starts + r * need, need) ^ total;
         if (unlikely(wrong)) goto done;
 
-        int64_t at[BATCH];
-        for (int r = 0; r < rows; r++) {
-            at[r] = first + r;
-            if (id_col < 0) continue;
+        // Whether SHORT_ROOM bytes can be read from every start; if not, only parse_*_long may
+        int room = limit - starts[rows * need - 1] >= SHORT_ROOM;
 
-            int64_t id;
-            if (unlikely(!parse_i64_open(starts[r * need + id_col], limit, &id))) goto done;
-            if (ids) {
-                ids[first + r] = id;
-                continue;
+        int64_t at[BATCH];
+        if (id_col < 0) {
+            for (int r = 0; r < rows; r++) at[r] = first + r;
+        } else {
+            int64_t* id = ids ? ids + first : at;
+            for (int r = 0; r < rows; r++) {
+                const char* token = starts[r * need + id_col];
+#if TJ_HAVE_SWAR
+                id[r] = room ? short_id(token) : 0;
+                if (likely(id[r])) continue;
+#endif
+                if (unlikely(!parse_i64_open(token, limit, &id[r]))) goto done;
             }
-            if (id < 1 || id > n) goto done;
-            at[r] = id - 1;
-            uint64_t bit = 1ULL << (at[r] & 63);
-            if (placed[at[r] >> 6] & bit) goto done;
-            placed[at[r] >> 6] |= bit;
+            uint64_t repeated = 0;
+            for (int r = 0; r < rows; r++) {
+                if (ids) {
+                    at[r] = first + r;
+                    continue;
+                }
+                uint64_t to = (uint64_t) id[r] - 1;     // Ids under 1 wrap to over n
+                if (unlikely(to >= (uint64_t) n)) goto done;
+                repeated |= placed[to >> 6] >> (to & 63);
+                placed[to >> 6] |= 1ULL << (to & 63);
+                at[r] = (int64_t) to;
+            }
+            if (unlikely(repeated & 1)) goto done;
         }
 
         if (as_int) {
@@ -921,10 +966,10 @@ static int read_batches(const tj_file* file, const tj_frame_t* frame, const acti
         for (int r = 0; r < rows; r++) {
             row[r] = convert ? parsed[r] : (double*) out + at[r] * n_cols;
         }
-        int room = limit - starts[rows * need - 1] >= SHORT_ROOM;
+        uint8_t any = SINGLE;
         for (int a = 0; a < n_actions; a++) {
-            if (!read_column(starts, need, rows, actions[a].col, actions[a].slot, limit, room,
-                             &paired[a], row)) goto done;
+            if (!read_column(starts, need, rows, actions[a].col, actions[a].slot, limit,
+                             room ? &parsers[a] : &any, row)) goto done;
         }
         if (convert) {
             for (int r = 0; r < rows; r++) {
@@ -935,7 +980,7 @@ static int read_batches(const tj_file* file, const tj_frame_t* frame, const acti
     err = TJ_OK;
 
 done:
-    free(paired);
+    free(parsers);
     free(placed);
     free(starts);
     return err;

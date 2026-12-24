@@ -111,7 +111,7 @@ def mixed(value: float) -> str:
 rng = np.random.default_rng(64)
 path = os.path.join(TMP_DIR, "batches.lammpstrj")
 for n in (1, 2, 3, 63, 64, 65, 127, 128, 129, 200):
-    for style in ("%g", "%.17g", mixed):
+    for style in ("%g", "%.8f", "%.17g", mixed):
         write = style if callable(style) else style.__mod__
         values = rng.normal(0, 1, (n, 4)) * [1, 10, 1000, 0.01]
         text = [[write(v) for v in row] for row in values]
