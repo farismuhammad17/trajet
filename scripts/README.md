@@ -16,13 +16,32 @@ The version is written in three places, and this sets all of them: `__version__`
 ## check.sh
 
 ```bash
-scripts/check.sh              # tests and fuzzers, with gcc and with clang
-scripts/check.sh -q           # tests only
+scripts/check.sh              # everything, both compilers
+scripts/check.sh -t           # tests only (-q does the same)
+scripts/check.sh -f           # both fuzzers only
+scripts/check.sh -s           # fuzz_scan only: the SIMD row scanner against the scalar one
+scripts/check.sh -p           # fuzz_parse only: the number parser against strtod, strtoll
+scripts/check.sh -c clang     # one compiler
+scripts/check.sh -n 100000    # that many random cases in each fuzzer
+scripts/check.sh -r           # random cases only, not the dumps in benchmark/data
 ```
 
-What a change must pass before it is pushed: `make test` (with the SIMD and the scalar scanner) and `make fuzz`, once with gcc and once with clang, which build the SIMD code differently. It stops at the first failure, uses `.venv`'s Python when there is one, and leaves the default build behind.
+What a change must pass before it is pushed: the tests (with the SIMD and the scalar scanner) and the fuzzers, once with gcc and once with clang, which build the SIMD code differently. Flags combine, so `scripts/check.sh -tp -c gcc -r` runs the tests and `fuzz_parse` with gcc. It stops at the first failure, uses `.venv`'s Python when there is one, and leaves the default build behind. CI fuzzes with it too.
 
 Both compilers here build for Linux. clang in WSL is not a Windows build; only `wheels.sh` shows what Windows gets.
+
+## ipb.sh
+
+```bash
+scripts/ipb.sh                               # trajet, benchmark/data/melt_100mb.lammpstrj
+scripts/ipb.sh run.lammpstrj                 # another dump, not a compressed one
+scripts/ipb.sh --libraries trajet mdapy      # these, as benchmark.py names them, or all
+scripts/ipb.sh -n 9                          # median of 9 runs instead of 5
+```
+
+CPU cycles and instructions per row and per byte, reading every position on one thread with the readers of `benchmark/benchmark.py`. MB/s follow the clock, which moves with the power mode, the battery and the heat; these hardly do, so they are the numbers to compare two versions of the code, or two libraries, with. They do depend on the CPU, the compiler and the dump, so name those next to them. At a given clock, one core reads about GHz / (cycles per byte) GB/s. The ratio is each library's cycles over the first one's.
+
+It counts with `perf stat`, so it needs Linux and `perf`, and it writes nothing. One run only imports the library, another also reads the dump, and the difference is what counts; opening the file is part of it. Only the program's own cycles are counted, not the system's. With frames of a few hundred atoms, Python's own work for each frame is most of what it shows.
 
 ## wheels.sh
 

@@ -83,31 +83,34 @@ static inline int at_end(const char* p, const char* stop, int open) {
 
 #if TJ_HAVE_SWAR
 
-/*
-Digits at the start of the 8 bytes at p, at most max, and their value. Reads all 8 bytes.
-Per-byte digit test, then the fast_float combine: pairs, fours, all eight.
-*/
+#define ZEROS       0x3030303030303030ULL       // "00000000": x ^ ZEROS makes digits 0..9
+
+/* The top bit of every byte of t that is over 9 */
+static ALWAYS_INLINE uint64_t not_digits(uint64_t t) {
+    return (((t & 0x7F7F7F7F7F7F7F7FULL) + 0x7676767676767676ULL) | t) & 0x8080808080808080ULL;
+}
+
+/* The number whose 8 digits are the bytes of d, first digit lowest: pairs, fours, all eight */
+static ALWAYS_INLINE uint64_t eight_digits(uint64_t d) {
+    d = d * 10 + (d >> 8);
+    d = (((d & 0x000000FF000000FFULL) * (100 + (1000000ULL << 32)))
+       + (((d >> 16) & 0x000000FF000000FFULL) * (1 + (10000ULL << 32)))) >> 32;
+    return (uint32_t) d;
+}
+
+/* Digits at the start of the 8 bytes at p, at most max, and their value. Reads all 8 bytes. */
 static inline int digit_run(const char* p, int64_t max, uint64_t* value) {
     uint64_t x;
     memcpy(&x, p, 8);
 
-    uint64_t high_nibble = (x & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL;
-    uint64_t low_carry   = ((x & 0x0F0F0F0F0F0F0F0FULL) + 0x0606060606060606ULL)
-                         & 0xF0F0F0F0F0F0F0F0ULL;
-    uint64_t not_digit   = high_nibble | low_carry;
-    uint64_t flags = (((not_digit & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL) | not_digit)
-                   & 0x8080808080808080ULL;
+    uint64_t t     = x ^ ZEROS;
+    uint64_t flags = not_digits(t);
 
     int run = flags ? __builtin_ctzll(flags) / 8 : 8;
     if (run > max) run = (int) max;
     if (run == 0) return 0;
 
-    uint64_t d = (x - 0x3030303030303030ULL) << (8 * (8 - run));
-    d = d * 10 + (d >> 8);
-    d = (((d & 0x000000FF000000FFULL) * (100 + (1000000ULL << 32)))
-       + (((d >> 16) & 0x000000FF000000FFULL) * (1 + (10000ULL << 32)))) >> 32;
-
-    *value = (uint32_t) d;
+    *value = eight_digits(t << (8 * (8 - run)));
     return run;
 }
 
@@ -353,40 +356,70 @@ static ALWAYS_INLINE int parse_f64_to(const char* token, const char* stop, int o
 
 /*
 The numbers dumps are full of: up to 7 digits, then maybe a point and up to 16 more, then
-maybe an exponent, as in -0.839798 or 1.5e-05. No loops, and the value from the same steps as
-parse_f64_to, so the same bits. 0 for anything else, good or bad, which parse_f64_to decides.
+maybe an exponent, as in -0.839798 or 1.5e-05. The point is slid out of the first 8 bytes, so
+the digits on both sides of it are converted as one number. The value comes from the same
+steps as parse_f64_to, so the same bits. 0 for anything else, good or bad, which
+parse_f64_to decides.
 */
 static ALWAYS_INLINE int short_f64(const char* token, double* value) {
     int negative = (*token == '-');
     const char* p = token + negative;
 
+    uint64_t x;
+    memcpy(&x, p, 8);
+    uint64_t t     = x ^ ZEROS;
+    uint64_t flags = not_digits(t);
+    if (unlikely(!flags)) return 0;
+
+    int whole = __builtin_ctzll(flags) >> 3;
+    if (unlikely(whole == 0)) return 0;
+
     uint64_t mantissa, part;
-    int whole = digit_run(p, 8, &mantissa);
-    if (unlikely(whole == 0 || whole == 8)) return 0;
-    p += whole;
-
     int fraction = 0;
-    if (*p == '.') {
-        p++;
-        fraction = digit_run(p, 8, &part);
-        if (unlikely(fraction == 0)) return 0;
-        mantissa = mantissa * pow10_u64[fraction] + part;
-        p += fraction;
+    if (p[whole] == '.') {
+        uint64_t rest   = flags & (flags - 1);
+        uint64_t below  = ((flags & (0 - flags)) >> 7) - 1;
+        uint64_t digits = (t & below) | ((t >> 8) & ~below);    // The point slid out
 
-        if (likely(is_sep(*p))) {       // At most 15 digits: always exact
-            double v = (double) (int64_t) mantissa / pow10_exact[fraction];
-            *value = negative ? -v : v;
-            return 1;
-        }
-        if (fraction == 8) {
+        if (rest) {     // Ends in these 8 bytes: all its digits converted as one number
+            int end = __builtin_ctzll(rest) >> 3;
+            fraction = end - whole - 1;
+            mantissa = eight_digits(digits << (8 * (9 - end)));
+            p += end;
+            if (likely(is_sep(*p) && fraction > 0)) {
+                double v = (double) (int64_t) mantissa / pow10_exact[fraction];
+                *value = negative ? -v : v;
+                return 1;
+            }
+        } else {        // Goes on at p + 8, known before the point is found
+            fraction = 7 - whole;
+            mantissa = eight_digits(digits << 8);
+            p += 8;
             int more = digit_run(p, 8, &part);
             if (more > 0) {
-                if (unlikely(whole + fraction + more > MAX_DIGITS)) return 0;
                 mantissa = mantissa * pow10_u64[more] + part;
                 fraction += more;
                 p += more;
             }
+            if (likely(is_sep(*p) && fraction > 0)) {   // At most 15 digits: always exact
+                double v = (double) (int64_t) mantissa / pow10_exact[fraction];
+                *value = negative ? -v : v;
+                return 1;
+            }
+            if (more == 8) {
+                more = digit_run(p, 8, &part);
+                if (more > 0) {
+                    if (unlikely(whole + fraction + more > MAX_DIGITS)) return 0;
+                    mantissa = mantissa * pow10_u64[more] + part;
+                    fraction += more;
+                    p += more;
+                }
+            }
         }
+        if (unlikely(fraction == 0)) return 0;
+    } else {
+        mantissa = eight_digits(t << (8 * (8 - whole)));
+        p += whole;
     }
 
     int exponent = -fraction;

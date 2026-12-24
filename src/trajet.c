@@ -17,7 +17,9 @@
 #define INDEX_MAGIC     "TJINDEX2"     // 1.0 read general triclinic boxes wrongly
 #define INDEX_MIN_AGE   2       // Seconds unchanged before an index is saved
 #define COUNT_BLOCK     65536   // Bytes per newline count, for the threaded index pass
-#define STRIP_BLOCKS    16      // Blocks a thread maps, counts and releases together
+// Blocks a thread maps, counts and releases together, 4 MB: threads releasing pages at once
+// hold each other up, for seconds with 1 MB pieces, and larger ones only take more memory
+#define STRIP_BLOCKS    64
 
 typedef struct {
     int64_t offset;         // First byte of the frame

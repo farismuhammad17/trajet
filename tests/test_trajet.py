@@ -1500,4 +1500,109 @@ for values in ([], [b""], [b"", b""], [b"C", b"Na", b""], ["é".encode(), b"abc"
         got = decode(raw)
         assert got.dtype == want.dtype and got.tolist() == want.tolist(), (values, got, want)
 
+# timeseries of other columns: what reading them frame by frame gives, however it is asked for
+def fails(error: type, text: str, call) -> None:
+    try:
+        call()
+    except error as e:
+        assert text in str(e), (text, e)
+        return
+    raise AssertionError(f"expected {error.__name__}: {text}")
+
+names = ["id", "type", "x", "y", "z", "vx", "vy", "vz", "fx", "fy", "fz", "c_pe"]
+sets = [(["vx", "vy", "vz"], "velocities"), (["fx", "fy", "fz"], "forces"), (["c_pe"], "c_pe"),
+        (["c_pe", "z", "vx", "type", "id"], ["c_pe", "z", "vx", "type", "id"]),
+        (["c_pe", "vx", "vy", "vz"], ["c_pe", "velocities"])]
+for case, kw in enumerate(({}, {'id_gaps': True, 'triclinic': True}, {'crlf': True},
+                           {'columns': names[1:], 'shuffle': False})):
+    # A file each: Windows can't overwrite one still mapped
+    moving = os.path.join(TMP_DIR, f"moving_{case}.lammpstrj")
+    kw = {'n_frames': 20, 'n_atoms': 30, 'columns': names, **kw}
+    truth = write_dump(moving, seed=case, **kw)
+    # With gaps every frame has other ids, so only all atoms are in each
+    groups = [slice(None)] if "id_gaps" in kw else [slice(None), slice(4, 20, 3), [7, 2, 7, 0], [5]]
+    split = os.path.join(TMP_DIR, f"parts_{case}.%.lammpstrj")
+    targets = [moving, *compressed_copies(moving)]
+    if "id" in kw['columns']:
+        rng = np.random.default_rng(case)
+        shares = [split_frame(frame, 3, rng) for frame in frames_of(moving)]
+        for proc in range(3):
+            with open(split.replace("%", str(proc)), "w") as f:
+                f.write("".join(share[proc] for share in shares))
+        targets.append(split)
+
+    for target in targets:
+        for wanted, asked in sets:
+            if not set(wanted) <= set(truth[0]['columns']):
+                continue
+            at = [truth[0]['columns'].index(name) for name in wanted]
+            want = np.stack([frame['table'][:, at] for frame in truth])
+            for threads in (1, 4):
+                def read(group=None, **more):
+                    u = trajet.Universe(target, cache_index=False)
+                    atoms = None if group is None else u.atoms[group]
+                    return u.trajectory.timeseries(atoms, columns=asked, threads=threads, **more)
+
+                assert read().tobytes() == want.tobytes(), (target, asked)
+                for group in groups:
+                    assert np.array_equal(read(group, start=3, stop=17, step=4),
+                                          want[3:17:4][:, group]), (target, asked, group)
+                for order in ("afc", "caf", "fca"):
+                    axes = ["fac".index(axis) for axis in order]
+                    assert np.array_equal(read(order=order), want.transpose(axes)), order
+                out = np.full(want.shape, np.nan, dtype=np.float32)
+                assert read(out=out) is out and np.array_equal(out, want.astype(np.float32))
+                fails(ValueError, "out must have shape", lambda: read(out=np.empty((20, 30, 9))))
+
+        # The current frame's own arrays, and positions, are the same as ever
+        u = trajet.Universe(target, cache_index=False)
+        vel = u.trajectory.timeseries(columns="velocities")
+        force = u.trajectory.timeseries(columns="forces")
+        for ts, xyz in zip(u.trajectory, u.trajectory.timeseries()):
+            assert ts.velocities.tobytes() == vel[ts.frame].tobytes()
+            assert ts.forces.tobytes() == force[ts.frame].tobytes()
+            assert ts.positions.tobytes() == xyz.tobytes()
+
+    t = trajet.Universe(moving, cache_index=False).trajectory
+    for bad in ([], ["vx", "vx"], ["velocities", "vy"], "", ["positions"]):
+        fails((KeyError if bad == "" else ValueError), "", lambda: t.timeseries(columns=bad))
+    fails(KeyError, "'nope' not in frame 0", lambda: t.timeseries(columns=["vx", "nope"]))
+
+# As the file has them: a scaled column is not converted, nor an origin subtracted
+scaled = os.path.join(TMP_DIR, "scaled_columns.lammpstrj")
+truth = write_dump(scaled, columns=("id", "xs", "ys", "zs"), triclinic=True)
+got = trajet.Universe(scaled, cache_index=False).trajectory.timeseries(columns=["xs", "ys", "zs"])
+assert got.tobytes() == np.stack([frame['table'][:, 1:] for frame in truth]).tobytes()
+
+# Atoms that come and go: an error, or the group's rows
+varied = os.path.join(TMP_DIR, "varied_columns.lammpstrj")
+truth = write_dump(varied, n_frames=6, n_atoms=40, columns=names, varying_atoms=True, seed=3)
+u = trajet.Universe(varied, cache_index=False)
+fails(trajet.TrajetError, "atom count changes",
+      lambda: u.trajectory.timeseries(columns="velocities"))
+got = u.trajectory.timeseries(u.atoms[:20], columns="velocities")
+assert np.array_equal(got, np.stack([frame['table'][:20, 5:8] for frame in truth]))
+
+# Text says so; so does a column that later frames lack
+t = trajet.Universe(lazy, cache_index=False).trajectory
+fails(trajet.TrajetError, "'element' (it holds text", lambda: t.timeseries(columns="element"))
+fails(trajet.TrajetError, "'element' (it holds text",
+      lambda: t.timeseries(columns=["x", "element"]))
+frames = frames_of(moving)
+frames[9] = frames[9].replace("c_pe", "c_ke")
+fewer = os.path.join(TMP_DIR, "fewer.lammpstrj")
+with open(fewer, "w") as f:
+    f.write("".join(frames))
+t = trajet.Universe(fewer, cache_index=False).trajectory
+fails(KeyError, "'c_pe' not in frame 9", lambda: t.timeseries(columns="c_pe"))
+
+# A data file has velocities only
+u = trajet.Universe(SMALL_DATA)
+want = u.trajectory.ts.velocities
+assert np.array_equal(u.trajectory.timeseries(columns="velocities"), want[None])
+assert np.array_equal(u.trajectory.timeseries(u.atoms[3:9], columns=["vz", "vx"], order="afc"),
+                      want[3:9][:, None, [2, 0]])
+assert u.trajectory.timeseries(start=1).shape == (0, len(want), 3)
+fails(KeyError, "'fx' not in the data file", lambda: u.trajectory.timeseries(columns="forces"))
+
 print(f"all {passed} generated cases + error cases passed")

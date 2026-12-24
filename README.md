@@ -111,6 +111,7 @@ xyz = u.trajectory.timeseries()         # (frames, atoms, 3), parsed on every co
 
 oxygen = u.select_atoms("type 2")       # also "id 1:100", "index 0:9", "bynum 1-10", "all"
 u.trajectory.timeseries(oxygen, start=100, step=10)
+vel = u.trajectory.timeseries(columns="velocities")         # or "forces", or any columns
 ```
 
 Rows are sorted by `id`, values are float64, and ids are exact int64s. The Timestep is refilled in place on every frame, so copy an array to keep it. Other columns go in `ts.data` with `additional_columns=["c_pe"]`, or `True` for every column MDAnalysis does not read itself.
@@ -146,9 +147,12 @@ trajet.Universe("run.lammpstrj.gz")                  # gzip or zstd, as LAMMPS w
 ### Raw columns
 
 ```python
+u.trajectory.timeseries(columns=["vx", "c_pe"])                     # (frames, atoms, 2), every core
 u.trajectory.read_columns(frame, ["x", "c_pe"])                     # float64, sorted by id
 u.trajectory.read_columns(frame, ["id", "type", "ix"], dtype=np.int64)  # exact integers
 ```
+
+`timeseries(columns=...)` takes a name, a list of them, `"velocities"` (`vx vy vz`) or `"forces"` (`fx fy fz`), and every other argument it takes for positions. Columns come as the dump has them: `x y z` or `xs ys zs` asked for by name are neither scaled nor shifted, which positions, read without `columns`, are.
 
 ### Threads, subsets and memory
 
@@ -192,14 +196,14 @@ Reading a dump is turning text into numbers. trajet does that in C, straight fro
 1. **A plain dump is mapped, not read.** `mmap` (`MapViewOfFile` on Windows) gives the parser the page cache's own bytes: no copying into buffers, and no line objects.
 2. **Frames are indexed once, on every core.** Opening reads only frame headers. The newlines between them are counted on every core, in 64 KB blocks with vector adds, and atom rows are jumped over by those counts, searching only the block where a frame ends; the frames found are exactly those of a one-thread pass. The index is saved next to the dump, so reopening costs nothing.
 3. **Rows are split with SIMD.** 64 bytes at a time become a bitmask of separators and one of newlines, and every value's start is read off the bits, up to the last column needed. It is plain C with vector extensions, which compile to SSE2 on x86-64 and NEON on arm64, plus one instruction per CPU to gather a bitmask (SSE2's movemask, NEON's pairwise adds): no CPU checks at run time.
-4. **Digits are read 8 at a time.** Eight bytes are loaded as one 64-bit word, checked for digits and combined into a number in a few multiplies (SWAR), never reading past the end of the file.
+4. **Digits are read 8 at a time.** Eight bytes are loaded as one 64-bit word, checked for digits and combined into a number in a few multiplies (SWAR), never reading past the end of the file. A decimal point among them is slid out first, so a number such as `-2.51164` is converted once, not once per side.
 5. **Floats take the shortest exact path.** Up to 15 digits with a small exponent, which is what LAMMPS writes, take Clinger's path: one exactly rounded multiply. Up to 19 digits with any exponent take Eisel–Lemire: one 128-bit multiply by a tabulated power of five. Only longer numbers fall back to `strtod`.
 6. **Only what is asked for is parsed.** Each read plans the columns it needs and skips the rest. `timeseries(group)` drops a row as soon as its id says it is not wanted.
 7. **Rows go straight to their place.** When ids are 1..N, as LAMMPS writes them, each row is written at its final index while parsing, so there is no sort; other ids are sorted after.
 8. **Conversions happen while parsing.** Scaled coordinates, image unwrapping and the origin shift are done on each row in C, as it is parsed.
 9. **Frames are parsed in parallel.** `timeseries` hands frames to every core; the C core releases the GIL and a file can be read by many threads at once.
 
-None of this changes a value. Every fast path has a slow reference it must equal, bit for bit: the SIMD scanner against the scalar one, the parser against `strtod`, the conversions against LAMMPS's formulas. `make fuzz` checks hundreds of millions of cases, and the tests read every case with the SIMD and the scalar scanner.
+None of this changes a value. Every fast path has a slow reference it must equal, bit for bit: the SIMD scanner against the scalar one, the parser against `strtod`, the conversions against LAMMPS's formulas. `scripts/check.sh -f` checks hundreds of millions of cases, and the tests read every case with the SIMD and the scalar scanner.
 
 ## How it is built
 
@@ -218,12 +222,13 @@ For working on trajet:
 ```bash
 make                # the portable library, into trajet/
 make native         # the same, tuned for this CPU (-march=native); make -B undoes it
-make test           # every test, with the SIMD scanner and then the scalar one
-make fuzz           # SIMD scanner against scalar; parser against strtod and benchmark/data
 make benchmark      # benchmark/benchmark.py; see benchmark/README.md
 make profile        # perf profile of one read, into benchmark/profile/profile.txt
 make dist           # the sdist and wheel pip would build, into dist/
 make clean
+
+scripts/check.sh    # every test and fuzzer, with gcc and clang; -h lists flags to pick some
+scripts/ipb.sh      # CPU cycles and instructions per row and per byte
 ```
 
 `make profile` builds with the usual flags plus debug symbols, so small helpers are inlined and count towards the function that calls them: use it to see where time goes, and the benchmark to see how fast it is. `make -C benchmark 5gb` writes a melt dump of any size. `python3 src/pow5.py > src/pow5.h` regenerates the Eisel–Lemire table.
@@ -265,7 +270,7 @@ make clean
     benchmark/            benchmark against MDAnalysis, ASE, OVITO and mdapy
     Porting/              moving from MDAnalysis, ASE, OVITO or a hand-written reader
     examples/             MSD, RDF and temperature from a dump
-    scripts/              version bump, local checks, CI on a branch, release, zig wheels
+    scripts/              version bump, local checks, cycles per byte, CI on a branch, release, zig wheels
     conda/                conda recipe
     setup.py              builds the C core for pip
 
