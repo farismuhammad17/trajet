@@ -152,7 +152,7 @@ with open(path, "w") as f:
 
 u = trajet.Universe(path)
 try:
-    u.trajectory[1]
+    u.trajectory[1].positions
     raise AssertionError("row with missing column should fail")
 except trajet.TrajetError:
     pass
@@ -268,7 +268,7 @@ with open(path, "w") as f:
 
 first_row_line = text[:second].count("\n") + 2
 try:
-    trajet.Universe(path).trajectory[1]
+    trajet.Universe(path).trajectory[1].positions
     raise AssertionError("bad row should fail")
 except trajet.TrajetError as e:
     assert f"line {first_row_line})" in str(e), str(e)
@@ -1516,6 +1516,161 @@ for _ in range(50):
     with ThreadPoolExecutor(8) as pool:
         got = list(pool.map(lambda _: reader.ts.positions.tobytes(), range(8)))
     assert got == [want] * 8
+
+# positions, velocities and forces are parsed when asked for, and from then on at every move
+import copy
+import itertools
+import pickle
+
+GROUP_NAMES = ("positions", "velocities", "forces")
+on_demand = os.path.join(TMP_DIR, "on_demand.lammpstrj")
+
+def write_groups(path: str, coords: str = "x y z ix iy iz", bad: str | None = None) -> None:
+    "5 frames; the last atom of frame 2 has a word in column bad"
+    names = f"id {coords} vx vy vz fx fy fz c_pe".split()
+    rng = np.random.default_rng(5)
+    with open(path, "w") as f:
+        for frame in range(5):
+            f.write(f"ITEM: TIMESTEP\n{frame}\nITEM: NUMBER OF ATOMS\n70\n"
+                    f"ITEM: BOX BOUNDS pp pp pp\n-1.5 9\n0.25 7\n0 9\nITEM: ATOMS {' '.join(names)}\n")
+            for atom in rng.permutation(70) + 1:
+                row = [str(atom), *(f"{v:.6g}" for v in rng.normal(size=len(names) - 1))]
+                for k, name in enumerate(names):
+                    if name in ("ix", "iy", "iz"):
+                        row[k] = str(rng.integers(-2, 3))
+                f.write(" ".join(row) + "\n")
+    if bad:
+        lines = open(path).read().split("\n")
+        at = 3 * 79 - 1
+        row = lines[at].split()
+        row[names.index(bad)] = "oops"
+        lines[at] = " ".join(row)
+        open(path, "w").write("\n".join(lines))
+
+def reads_of(reader) -> list:
+    "What is parsed from now on, as (frame, groups)"
+    reads, source = [], reader._ts._source
+    for one in (reader, source):
+        def spy(plan, groups, arrays, extras=(), read=one._read_groups):
+            if groups or extras:
+                reads.append((plan.index, *groups))
+            return read(plan, groups, arrays, extras)
+        one._read_groups = spy
+    return reads
+
+for coords, options in (("x y z ix iy iz", {}), ("x y z", {'absolute_coordinates': True}),
+                        ("x y z ix iy iz", {'unwrap_images': True}), ("xs ys zs", {}),
+                        ("x y z", {'additional_columns': ["c_pe", "vx"]})):
+    write_groups(on_demand, coords)
+    fresh = lambda path=on_demand: trajet.Universe(path, cache_index=False, **options).trajectory
+    want = {'positions': fresh().timeseries(),
+            'velocities': fresh().timeseries(columns="velocities"),
+            'forces': fresh().timeseries(columns="forces")}
+    pe = fresh().timeseries(columns="c_pe")[:, :, 0]
+    for path in (on_demand, compressed_copies(on_demand)[0]):
+        for size in range(4):
+            for asked in itertools.combinations(GROUP_NAMES, size):
+                reader = fresh(path)
+                for ts in reader:
+                    assert ts.has_positions and ts.has_velocities and ts.has_forces
+                    for name in asked:
+                        assert getattr(ts, name).tobytes() == want[name][ts.frame].tobytes(), \
+                            (coords, options, asked, name, ts.frame)
+                    if 'additional_columns' in options:
+                        assert np.array_equal(ts.data["c_pe"], pe[ts.frame])
+                        assert np.array_equal(ts.data["vx"], want['velocities'][ts.frame, :, 0])
+                    assert ts._used == set(asked)
+
+write_groups(on_demand)
+opened_groups = lambda path=on_demand: trajet.Universe(path, cache_index=False).trajectory
+first, vel = opened_groups().timeseries(), opened_groups().timeseries(columns="velocities")
+
+reader = opened_groups()
+reads = reads_of(reader)
+for ts in reader:
+    pass
+assert reads == []
+for ts in reader:
+    ts.positions, ts.positions
+assert reads == [(k, "positions") for k in (0, 1, 2, 3, 4, 0)], reads    # Then rewinds
+reads.clear()
+reader[3].velocities
+reader[4]
+assert reads == [(3, "positions"), (3, "velocities"), (4, "positions", "velocities")], reads
+
+# An array handed out follows the Timestep, asked for again or not; so does one put there
+reader = opened_groups()
+held = reader.ts.positions
+for ts in reader:
+    assert np.array_equal(held, first[ts.frame])
+assert reader.ts.positions is held
+for mine in (np.zeros((70, 3), dtype=np.float32), np.zeros((70, 6))[:, ::2],
+             np.zeros((70, 3), order="F")):
+    reader[1].positions = mine
+    assert reader.ts.positions is mine and not mine.any()
+    reader[2]
+    assert reader.ts.positions is mine and np.array_equal(mine, first[2].astype(mine.dtype))
+reader = opened_groups()
+reader.ts.positions += 1
+assert np.array_equal(reader.ts.positions, first[0] + 1)
+assert np.array_equal(reader[0].positions, first[0])
+
+# After closing, with the reader gone, and in copies
+reader = opened_groups()
+ts = reader[3]
+reader.close()
+assert np.array_equal(ts.velocities, vel[3]) and np.array_equal(ts.positions, first[3])
+assert np.array_equal(opened_groups()[2].velocities, vel[2])
+reader = opened_groups()
+for clone in (copy.copy, copy.deepcopy, lambda ts: pickle.loads(pickle.dumps(ts))):
+    kept = clone(reader[1])
+    assert kept.frame == 1 and kept.data == reader.ts.data
+    assert np.array_equal(kept.positions, first[1]) and np.array_equal(kept.velocities, vel[1])
+kept = copy.deepcopy(reader[1])
+reader[2]
+assert np.array_equal(kept.positions, first[1]) and np.array_equal(reader.ts.positions, first[2])
+
+# Nothing holds the file once the reader and its Timestep are gone, without waiting for gc
+gc.disable()
+try:
+    reader = opened_groups()
+    reader[1].positions
+    files = weakref.ref(reader._files)
+    del reader
+    assert files() is None
+finally:
+    gc.enable()
+
+# A bad number is an error when its group is asked for, and leaves the frame before whole
+write_groups(on_demand, bad="vz")
+for path in (on_demand, compressed_copies(on_demand)[0]):
+    reader = opened_groups(path)
+    assert len([ts.positions for ts in reader]) == 5
+    try:
+        reader[2].velocities
+        raise AssertionError("a word in vz was read")
+    except trajet.TrajetError as e:
+        assert "frame 2" in str(e) and "'vz'" in str(e), e
+    reader = opened_groups(path)
+    held = reader[1].velocities
+    good = held.copy()
+    try:
+        reader[2]
+        raise AssertionError("a word in vz was read at a move")
+    except trajet.TrajetError as e:
+        assert "frame 2" in str(e), e
+    assert reader.frame == reader.ts.frame == 1 and reader.ts.data['step'] == 1
+    assert np.array_equal(reader.ts.velocities, good) and reader.ts.velocities is held
+    assert np.array_equal(reader[3].velocities, opened_groups()[3].velocities)
+
+# Threads asking for different groups at once
+write_groups(on_demand)
+for _ in range(30):
+    ts = opened_groups()[1]
+    with ThreadPoolExecutor(6) as pool:
+        got = list(pool.map(lambda name: getattr(ts, name).tobytes(), GROUP_NAMES[:2] * 3))
+    assert got == [first[1].tobytes(), vel[1].tobytes()] * 3
+passed += 1
 
 # What the header shows is still an error on opening
 try:

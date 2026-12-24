@@ -122,6 +122,9 @@ class DumpFiles:
         self._handles = []
         self._streams = []
 
+    def __del__(self):
+        self.close()
+
     @property
     def counted(self) -> bool:
         "Whether the number of frames is known without reading on"

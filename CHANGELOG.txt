@@ -6,9 +6,11 @@ Every column on every core
 - Values are the dump's own, neither scaled nor shifted. Without columns, timeseries gives positions as before
 
 Speed
+- Looping over frames parses only what is used: ts.positions, ts.velocities and ts.forces are read when first asked for, and from then on at every frame. Alone, each goes straight into its array, with no copy. A loop over positions takes half the cycles on a dump with velocities
 - A number's digits are converted once: the point is slid out of its first 8 characters, where the digits before and after it were converted apart and joined. Parsing takes about a fifth fewer cycles on LAMMPS's default output and no more in any style measured, with the same bits
 - Rows are read 64 at a time, a column at a time, and two rows' numbers are converted together with SIMD when both are short, as LAMMPS prints them by default. Longer ones, of up to 16 characters as %.8f prints, have all their digits converted at once. A frame with anything wrong in it is read again a row at a time, so errors name the same row and column
 - Finding the frames of a large dump hands its pages back 4 MB at a time, not 1 MB: on many threads that could hold the threads up, for a second or more on some runs
 
 Errors
+- In a loop over frames, a bad row or number is an error when a group that needs it is read, not on reaching the frame
 - Reading one text column as numbers says that it holds text, as it did for several

@@ -114,7 +114,7 @@ u.trajectory.timeseries(oxygen, start=100, step=10)
 vel = u.trajectory.timeseries(columns="velocities")         # or "forces", or any columns
 ```
 
-Rows are sorted by `id`, values are float64, and ids are exact int64s. The Timestep is refilled in place on every frame, so copy an array to keep it. Other columns go in `ts.data` with `additional_columns=["c_pe"]`, or `True` for every column MDAnalysis does not read itself.
+Rows are sorted by `id`, values are float64, and ids are exact int64s. The Timestep is refilled in place on every frame, so copy an array to keep it. Its positions, velocities and forces are parsed when you first ask for them, and from then on at every frame, so a loop that uses only positions never parses the rest, and a bad number is an error when its group is read. Other columns go in `ts.data` with `additional_columns=["c_pe"]`, or `True` for every column MDAnalysis does not read itself.
 
 ### Opening files
 
