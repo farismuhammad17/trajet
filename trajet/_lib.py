@@ -104,6 +104,20 @@ def load_library() -> ctypes.CDLL:
         c_i64p,
     ]
 
+    lib.tj_read_run.restype = ctypes.c_int64
+    lib.tj_read_run.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS"),
+        ctypes.c_int32,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+
     lib.tj_read_text.restype = ctypes.c_int
     lib.tj_read_text.argtypes = [
         ctypes.c_void_p,

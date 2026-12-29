@@ -17,17 +17,16 @@ make
 ## Testing
 
 ```bash
-make test
-make fuzz
-make fuzz CC=clang
+scripts/check.sh        # everything, with gcc and with clang
+scripts/check.sh -t     # tests only; -f for the fuzzers, -h for more
 ```
 
-- `make test` runs `tests/test_trajet.py` twice, with the SIMD row scanner and with the scalar one (`TRAJET_SIMD=0`). Both must give the same values, errors and error lines.
-- `make fuzz` checks the SIMD scanner against the scalar one (`fuzz_scan`) and the number parser against `strtod` and `strtoll` (`fuzz_parse`), on random input and every token of the dumps in `benchmark/data/`. It must end with 0 mismatches. Run it with both gcc and clang: they compile the SIMD code differently.
+It stops at the first failure.
+
+- The tests run `tests/test_trajet.py` twice, with the SIMD row scanner and with the scalar one (`TRAJET_SIMD=0`). Both must give the same values, errors and error lines.
+- The fuzzers check the SIMD scanner against the scalar one (`fuzz_scan`) and the number parser against `strtod` and `strtoll` (`fuzz_parse`), on random input and every token of the dumps in `benchmark/data/`. They must end with 0 mismatches. Both gcc and clang matter: they compile the SIMD code differently.
 
 A new fast path needs three things: a slow reference it is checked against, cases in the fuzzers that reach it, and tests that pass with both scanners.
-
-`scripts/check.sh` runs all of the above with both compilers and stops at the first failure (`-q` skips the fuzzers).
 
 To run CI on a branch you've pushed, without a release, use `scripts/wheels.sh`: it starts the wheels workflow (every wheel, the sdist and the fuzzers), waits for it, and with `-d dist/ci` downloads the wheels; `-h` lists the options, and on a fork Actions must be enabled first. It is the way to build and test the Windows wheels without Windows: clang on Linux or in WSL builds for Linux, and only a Windows build shows what Windows gets.
 
@@ -46,7 +45,7 @@ python3 benchmark.py --sizes 10mb --no-save
 A pull request must:
 
 - pass CI: wheels built and tested on Linux, macOS and Windows, and the fuzzers on x86-64 and arm64 with gcc and clang;
-- pass `make test` and `make fuzz` locally, with no new compiler warnings (`-Wall -Wextra`);
+- pass `scripts/check.sh` locally, with no new compiler warnings (`-Wall -Wextra`);
 - add tests for what it changes;
 - for a speed change, show the before and after from `benchmark.py --no-save`.
 

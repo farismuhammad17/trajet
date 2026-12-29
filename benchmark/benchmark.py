@@ -393,26 +393,27 @@ def table(results: list[dict], meta: dict) -> str:
     if meta:
         lines += [f"{meta.get('cpu')}, {meta.get('cores')} cores, {meta.get('system')}, "
                   f"Python {meta.get('python')}. {meta.get('warmup', 0)} untimed warm-up round, "
-                  f"then {meta.get('rounds', meta.get('repeat'))} timed runs each in rotating order, "
+                  "then the timed runs in rotating order, as many as the runs column says, "
                   f"{meta.get('cache')} page cache, median shown.", ""]
     lines += [
-        "| library | version | file | read, median s (min-max) | MB/s | import (s) | "
+        "| library | version | file | runs | read, median s (min-max) | MB/s | import (s) | "
         "import + read (s) | first run (s) | cores used | peak memory (MB) | "
         "of which imports (MB) | max abs diff vs first library |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in results:
         label = LIBRARIES[r['library']][2]
         if r['status'] != "ok":
-            lines.append(f"| {label} | | {r['size']} | {r['status']} | | | | | | | | |")
+            lines.append(f"| {label} | | {r['size']} | | {r['status']} | | | | | | | | |")
             continue
         cores = f"{r['cpu_seconds'] / r['seconds']:.1f}" if 'cpu_seconds' in r else "n/a"
         spread = f" ({r['min_seconds']:.3f}-{r['max_seconds']:.3f})" if 'min_seconds' in r else ""
+        runs = len(r['all_seconds']) if 'all_seconds' in r else "n/a"
         imports = f"{r['import_mb']:.0f}" if r.get('import_mb') else "n/a"
         diff = f"{r['max_diff']:.2e}" if 'max_diff' in r else "n/a"
         timed = [f"{r[key]:.3f}" if key in r else "n/a"
                  for key in ("import_seconds", "total_seconds", "first_seconds")]
-        lines.append(f"| {label} | {r.get('version', '')} | {r['size']} | "
+        lines.append(f"| {label} | {r.get('version', '')} | {r['size']} | {runs} | "
                      f"{r['seconds']:.3f}{spread} | {r['file_mb'] / r['seconds']:.1f} | "
                      f"{' | '.join(timed)} | {cores} | {r['peak_mb']:.0f} | {imports} | {diff} |")
 
@@ -569,7 +570,7 @@ def main() -> None:
         if not names:
             raise SystemExit("no data/melt_*.lammpstrj yet; make one, e.g. `make 10mb`")
 
-        meta = {**machine(), 'rounds': args.rounds, 'warmup': args.warmup,
+        meta = {**machine(), 'warmup': args.warmup,
                 'cache': "cold" if args.cold else "warm"}
         results = run_benchmark({name: found[name] for name in names}, args.libraries,
                                 args.timeout, args.rounds, args.cold, args.warmup)
@@ -577,13 +578,12 @@ def main() -> None:
             print("\n" + table(results, meta))
             return
 
-        # Only results measured the same way share a plot
-        saved_meta.setdefault('rounds', saved_meta.get('repeat'))  # its name before --rounds
-        same = all(saved_meta.get(key) == meta[key] for key in ("cpu", "cores", "cache", "rounds"))
+        # Only results of the same machine and cache share a plot, whatever their rounds
+        same = all(saved_meta.get(key) == meta[key] for key in ("cpu", "cores", "cache"))
         if saved and not args.fresh and same:
             results = merge(saved, results)
         elif saved and not args.fresh:
-            print("\nearlier results were measured differently (machine, cache or rounds), "
+            print("\nearlier results were measured differently (machine or cache), "
                   "so they are replaced")
 
         RESULTS_DIR.mkdir(exist_ok=True)

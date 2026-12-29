@@ -26,40 +26,42 @@ Every atom position of every frame of a LAMMPS melt dump, read into one array, w
 
 <!-- benchmark:start -->
 
-aarch64, 8 cores, Linux-6.18.33.2-microsoft-standard-WSL2-aarch64-with-glibc2.43, Python 3.14.4. 1 untimed warm-up round, then 5 timed runs each in rotating order, warm page cache, median shown.
+aarch64, 8 cores, Linux-6.18.33.2-microsoft-standard-WSL2-aarch64-with-glibc2.43, Python 3.14.4. 1 untimed warm-up round, then the timed runs in rotating order, as many as the runs column says, warm page cache, median shown.
 
-| library | version | file | read, median s (min-max) | MB/s | import (s) | import + read (s) | first run (s) | cores used | peak memory (MB) | of which imports (MB) | max abs diff vs first library |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| trajet | 1.3.0 | 10mb | 0.042 (0.033-0.075) | 240.9 | 0.013 | 0.055 | 0.089 | 1.8 | 59 | 37 | 0.00e+00 |
-| trajet, 1 thread | 1.3.0 | 10mb | 0.047 (0.022-0.054) | 218.0 | 0.012 | 0.057 | 0.040 | 1.0 | 41 | 37 | 0.00e+00 |
-| MDAnalysis | 2.11.0 | 10mb | 0.658 (0.577-0.770) | 15.5 | 0.367 | 1.077 | 1.290 | 1.0 | 94 | 89 | 9.52e-07 |
-| ASE | 3.30.0 | 10mb | 0.242 (0.232-0.291) | 42.1 | 0.332 | 0.572 | 0.879 | 1.0 | 102 | 86 | 0.00e+00 |
-| OVITO | 3.18.0 | 10mb | 0.175 (0.146-0.251) | 58.3 | 0.148 | 0.321 | 0.701 | 1.0 | 105 | 87 | 0.00e+00 |
-| mdapy | 2.3.0 | 10mb | 0.183 (0.123-0.264) | 55.9 | 0.220 | 0.417 | 0.370 | 1.0 | 120 | 89 | 0.00e+00 |
-| trajet | 1.3.0 | 50mb | 0.083 (0.052-0.094) | 598.7 | 0.015 | 0.098 | 0.068 | 3.6 | 80 | 37 | 0.00e+00 |
-| trajet, 1 thread | 1.3.0 | 50mb | 0.163 (0.086-0.218) | 304.1 | 0.012 | 0.174 | 0.108 | 1.0 | 57 | 37 | 0.00e+00 |
-| MDAnalysis | 2.11.0 | 50mb | 2.962 (2.882-3.164) | 16.7 | 0.345 | 3.288 | 3.378 | 1.0 | 111 | 89 | 9.52e-07 |
-| ASE | 3.30.0 | 50mb | 1.218 (1.077-1.507) | 40.6 | 0.349 | 1.567 | 1.451 | 1.0 | 162 | 86 | 0.00e+00 |
-| OVITO | 3.18.0 | 50mb | 0.582 (0.542-0.788) | 84.9 | 0.149 | 0.758 | 0.672 | 1.0 | 138 | 87 | 0.00e+00 |
-| mdapy | 2.3.0 | 50mb | 0.629 (0.357-0.795) | 78.6 | 0.212 | 0.846 | 0.580 | 1.0 | 176 | 89 | 0.00e+00 |
-| trajet | 1.3.0 | 100mb | 0.129 (0.078-0.137) | 800.9 | 0.010 | 0.139 | 0.118 | 4.5 | 105 | 37 | 0.00e+00 |
-| trajet, 1 thread | 1.3.0 | 100mb | 0.260 (0.182-0.349) | 397.7 | 0.014 | 0.275 | 0.308 | 1.0 | 78 | 37 | 0.00e+00 |
-| MDAnalysis | 2.11.0 | 100mb | 6.145 (5.982-6.604) | 16.8 | 0.344 | 6.523 | 6.683 | 1.0 | 131 | 89 | 1.90e-06 |
-| ASE | 3.30.0 | 100mb | 2.690 (2.399-3.062) | 38.4 | 0.344 | 3.019 | 2.876 | 1.0 | 246 | 86 | 0.00e+00 |
-| OVITO | 3.18.0 | 100mb | 1.177 (1.019-1.360) | 87.7 | 0.154 | 1.334 | 1.171 | 1.0 | 181 | 87 | 0.00e+00 |
-| mdapy | 2.3.0 | 100mb | 0.989 (0.743-1.145) | 104.4 | 0.221 | 1.210 | 0.964 | 1.0 | 251 | 89 | 0.00e+00 |
-| trajet | 1.3.0 | 500mb | 0.270 (0.231-0.303) | 1855.5 | 0.013 | 0.283 | 0.357 | 6.1 | 317 | 37 | 0.00e+00 |
-| trajet, 1 thread | 1.3.0 | 500mb | 0.950 (0.858-1.019) | 528.1 | 0.010 | 0.966 | 1.039 | 1.0 | 232 | 37 | 0.00e+00 |
-| MDAnalysis | 2.11.0 | 500mb | 28.902 (26.624-30.052) | 17.4 | 0.367 | 29.269 | 30.837 | 1.0 | 297 | 89 | 1.90e-06 |
-| ASE | 3.30.0 | 500mb | 13.316 (12.106-14.499) | 37.7 | 0.388 | 13.755 | 15.873 | 1.0 | 838 | 86 | 0.00e+00 |
-| OVITO | 3.18.0 | 500mb | 5.176 (4.842-5.619) | 96.9 | 0.158 | 5.334 | 5.496 | 1.0 | 507 | 87 | 0.00e+00 |
-| mdapy | 2.3.0 | 500mb | 3.252 (3.061-3.786) | 154.2 | 0.254 | 3.456 | 5.169 | 1.0 | 817 | 89 | 0.00e+00 |
-| trajet | 1.3.0 | 1gb | 0.478 (0.354-1.188) | 2171.7 | 0.010 | 0.492 | 0.616 | 6.3 | 553 | 37 | 0.00e+00 |
-| trajet, 1 thread | 1.3.0 | 1gb | 1.880 (1.768-2.172) | 551.7 | 0.010 | 1.891 | 2.050 | 1.0 | 436 | 37 | 0.00e+00 |
-| MDAnalysis | 2.11.0 | 1gb | 61.063 (58.339-61.665) | 17.0 | 0.379 | 61.422 | 61.434 | 1.0 | 507 | 89 | 3.81e-06 |
-| ASE | 3.30.0 | 1gb | 28.499 (27.793-30.096) | 36.4 | 0.383 | 28.889 | 33.875 | 1.0 | 1626 | 86 | 0.00e+00 |
-| OVITO | 3.18.0 | 1gb | 10.332 (9.958-10.832) | 100.4 | 0.152 | 10.490 | 10.810 | 1.0 | 907 | 87 | 0.00e+00 |
-| mdapy | 2.3.0 | 1gb | 7.094 (6.854-7.148) | 146.2 | 0.254 | 7.369 | 12.797 | 1.0 | 1564 | 89 | 0.00e+00 |
+| library | version | file | runs | read, median s (min-max) | MB/s | import (s) | import + read (s) | first run (s) | cores used | peak memory (MB) | of which imports (MB) | max abs diff vs first library |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| trajet | 1.4.0 | 10mb | 5 | 0.041 (0.032-0.065) | 249.5 | 0.014 | 0.054 | 0.084 | 1.3 | 58 | 37 | 0.00e+00 |
+| trajet, 1 thread | 1.4.0 | 10mb | 5 | 0.017 (0.012-0.035) | 588.5 | 0.010 | 0.026 | 0.054 | 1.0 | 43 | 37 | 0.00e+00 |
+| MDAnalysis | 2.11.0 | 10mb | 5 | 0.658 (0.577-0.770) | 15.5 | 0.367 | 1.077 | 1.290 | 1.0 | 94 | 89 | 9.52e-07 |
+| ASE | 3.30.0 | 10mb | 5 | 0.242 (0.232-0.291) | 42.1 | 0.332 | 0.572 | 0.879 | 1.0 | 102 | 86 | 0.00e+00 |
+| OVITO | 3.18.0 | 10mb | 5 | 0.175 (0.146-0.251) | 58.3 | 0.148 | 0.321 | 0.701 | 1.0 | 105 | 87 | 0.00e+00 |
+| mdapy | 2.3.0 | 10mb | 5 | 0.183 (0.123-0.264) | 55.9 | 0.220 | 0.417 | 0.370 | 1.0 | 120 | 89 | 0.00e+00 |
+| trajet | 1.4.0 | 50mb | 5 | 0.062 (0.029-0.077) | 793.4 | 0.011 | 0.077 | 0.087 | 2.2 | 83 | 37 | 0.00e+00 |
+| trajet, 1 thread | 1.4.0 | 50mb | 5 | 0.062 (0.043-0.088) | 800.8 | 0.010 | 0.071 | 0.069 | 1.0 | 61 | 37 | 0.00e+00 |
+| MDAnalysis | 2.11.0 | 50mb | 5 | 2.962 (2.882-3.164) | 16.7 | 0.345 | 3.288 | 3.378 | 1.0 | 111 | 89 | 9.52e-07 |
+| ASE | 3.30.0 | 50mb | 5 | 1.218 (1.077-1.507) | 40.6 | 0.349 | 1.567 | 1.451 | 1.0 | 162 | 86 | 0.00e+00 |
+| OVITO | 3.18.0 | 50mb | 5 | 0.582 (0.542-0.788) | 84.9 | 0.149 | 0.758 | 0.672 | 1.0 | 138 | 87 | 0.00e+00 |
+| mdapy | 2.3.0 | 50mb | 5 | 0.629 (0.357-0.795) | 78.6 | 0.212 | 0.846 | 0.580 | 1.0 | 176 | 89 | 0.00e+00 |
+| trajet | 1.4.0 | 100mb | 5 | 0.084 (0.038-0.102) | 1232.7 | 0.011 | 0.092 | 0.094 | 3.9 | 106 | 37 | 0.00e+00 |
+| trajet, 1 thread | 1.4.0 | 100mb | 5 | 0.093 (0.058-0.224) | 1114.6 | 0.013 | 0.108 | 0.201 | 1.0 | 80 | 37 | 0.00e+00 |
+| MDAnalysis | 2.11.0 | 100mb | 5 | 6.145 (5.982-6.604) | 16.8 | 0.344 | 6.523 | 6.683 | 1.0 | 131 | 89 | 1.90e-06 |
+| ASE | 3.30.0 | 100mb | 5 | 2.690 (2.399-3.062) | 38.4 | 0.344 | 3.019 | 2.876 | 1.0 | 246 | 86 | 0.00e+00 |
+| OVITO | 3.18.0 | 100mb | 5 | 1.177 (1.019-1.360) | 87.7 | 0.154 | 1.334 | 1.171 | 1.0 | 181 | 87 | 0.00e+00 |
+| mdapy | 2.3.0 | 100mb | 5 | 0.989 (0.743-1.145) | 104.4 | 0.221 | 1.210 | 0.964 | 1.0 | 251 | 89 | 0.00e+00 |
+| trajet | 1.4.0 | 500mb | 5 | 0.135 (0.098-0.377) | 3702.5 | 0.014 | 0.150 | 0.575 | 4.8 | 311 | 37 | 0.00e+00 |
+| trajet, 1 thread | 1.4.0 | 500mb | 5 | 0.433 (0.373-0.685) | 1158.5 | 0.013 | 0.480 | 0.968 | 1.0 | 232 | 37 | 0.00e+00 |
+| MDAnalysis | 2.11.0 | 500mb | 5 | 28.902 (26.624-30.052) | 17.4 | 0.367 | 29.269 | 30.837 | 1.0 | 297 | 89 | 1.90e-06 |
+| ASE | 3.30.0 | 500mb | 5 | 13.316 (12.106-14.499) | 37.7 | 0.388 | 13.755 | 15.873 | 1.0 | 838 | 86 | 0.00e+00 |
+| OVITO | 3.18.0 | 500mb | 5 | 5.176 (4.842-5.619) | 96.9 | 0.158 | 5.334 | 5.496 | 1.0 | 507 | 87 | 0.00e+00 |
+| mdapy | 2.3.0 | 500mb | 5 | 3.252 (3.061-3.786) | 154.2 | 0.254 | 3.456 | 5.169 | 1.0 | 817 | 89 | 0.00e+00 |
+| trajet | 1.4.0 | 1gb | 10 | 0.209 (0.133-0.689) | 4969.7 | 0.012 | 0.223 | 0.162 | 5.7 | 550 | 37 | 0.00e+00 |
+| trajet, 1 thread | 1.4.0 | 1gb | 10 | 0.689 (0.487-1.028) | 1505.7 | 0.011 | 0.701 | 1.141 | 0.9 | 436 | 37 | 0.00e+00 |
+| MDAnalysis | 2.11.0 | 1gb | 5 | 61.063 (58.339-61.665) | 17.0 | 0.379 | 61.422 | 61.434 | 1.0 | 507 | 89 | 3.81e-06 |
+| ASE | 3.30.0 | 1gb | 5 | 28.499 (27.793-30.096) | 36.4 | 0.383 | 28.889 | 33.875 | 1.0 | 1626 | 86 | 0.00e+00 |
+| OVITO | 3.18.0 | 1gb | 5 | 10.332 (9.958-10.832) | 100.4 | 0.152 | 10.490 | 10.810 | 1.0 | 907 | 87 | 0.00e+00 |
+| mdapy | 2.3.0 | 1gb | 5 | 7.094 (6.854-7.148) | 146.2 | 0.254 | 7.369 | 12.797 | 1.0 | 1564 | 89 | 0.00e+00 |
+| trajet | 1.4.0 | 3gb | 10 | 0.505 (0.446-0.876) | 6020.5 | 0.012 | 0.517 | 0.785 | 6.5 | 1563 | 37 | 0.00e+00 |
+| trajet, 1 thread | 1.4.0 | 3gb | 10 | 1.967 (1.751-2.750) | 1544.9 | 0.012 | 1.978 | 3.155 | 1.0 | 1210 | 37 | 0.00e+00 |
 
 read: the read alone, ranked and plotted. import: the library's own imports on top of numpy, median. import + read: what a script waits for, median. first run: the untimed warm-up run, import + read, the first time the library's files load after the previous size or library; for information, it changes from run to run.
 
@@ -111,9 +113,10 @@ xyz = u.trajectory.timeseries()         # (frames, atoms, 3), parsed on every co
 
 oxygen = u.select_atoms("type 2")       # also "id 1:100", "index 0:9", "bynum 1-10", "all"
 u.trajectory.timeseries(oxygen, start=100, step=10)
+vel = u.trajectory.timeseries(columns="velocities")         # or "forces", or any columns
 ```
 
-Rows are sorted by `id`, values are float64, and ids are exact int64s. The Timestep is refilled in place on every frame, so copy an array to keep it. Other columns go in `ts.data` with `additional_columns=["c_pe"]`, or `True` for every column MDAnalysis does not read itself.
+Rows are sorted by `id`, values are float64, and ids are exact int64s. The Timestep is refilled in place on every frame, so copy an array to keep it. Its positions, velocities and forces are parsed when you first ask for them, and from then on at every frame, so a loop that uses only positions never parses the rest, and a bad number is an error when its group is read. Other columns go in `ts.data` with `additional_columns=["c_pe"]`, or `True` for every column MDAnalysis does not read itself.
 
 ### Opening files
 
@@ -146,9 +149,12 @@ trajet.Universe("run.lammpstrj.gz")                  # gzip or zstd, as LAMMPS w
 ### Raw columns
 
 ```python
+u.trajectory.timeseries(columns=["vx", "c_pe"])                     # (frames, atoms, 2), every core
 u.trajectory.read_columns(frame, ["x", "c_pe"])                     # float64, sorted by id
 u.trajectory.read_columns(frame, ["id", "type", "ix"], dtype=np.int64)  # exact integers
 ```
+
+`timeseries(columns=...)` takes a name, a list of them, `"velocities"` (`vx vy vz`) or `"forces"` (`fx fy fz`), and every other argument it takes for positions. Columns come as the dump has them: `x y z` or `xs ys zs` asked for by name are neither scaled nor shifted, which positions, read without `columns`, are.
 
 ### Threads, subsets and memory
 
@@ -191,15 +197,15 @@ Reading a dump is turning text into numbers. trajet does that in C, straight fro
 
 1. **A plain dump is mapped, not read.** `mmap` (`MapViewOfFile` on Windows) gives the parser the page cache's own bytes: no copying into buffers, and no line objects.
 2. **Frames are indexed once, on every core.** Opening reads only frame headers. The newlines between them are counted on every core, in 64 KB blocks with vector adds, and atom rows are jumped over by those counts, searching only the block where a frame ends; the frames found are exactly those of a one-thread pass. The index is saved next to the dump, so reopening costs nothing.
-3. **Rows are split with SIMD.** 64 bytes at a time become a bitmask of separators and one of newlines, and every value's start is read off the bits, up to the last column needed. It is plain C with vector extensions, which compile to SSE2 on x86-64 and NEON on arm64, plus one instruction per CPU to gather a bitmask (SSE2's movemask, NEON's pairwise adds): no CPU checks at run time.
-4. **Digits are read 8 at a time.** Eight bytes are loaded as one 64-bit word, checked for digits and combined into a number in a few multiplies (SWAR), never reading past the end of the file.
-5. **Floats take the shortest exact path.** Up to 15 digits with a small exponent, which is what LAMMPS writes, take Clinger's path: one exactly rounded multiply. Up to 19 digits with any exponent take Eisel–Lemire: one 128-bit multiply by a tabulated power of five. Only longer numbers fall back to `strtod`.
+3. **Rows are split with SIMD, 64 at a time.** 64 bytes at a time become a bitmask of separators, and each byte of the mask looks up where its bits are, so eight token starts are listed at once with no branch to guess wrong. It is plain C with vector extensions, which compile to SSE2 on x86-64 and NEON on arm64, plus a few instructions of each CPU: no CPU checks at run time.
+4. **Numbers are converted two at a time.** A token ends just before the next one starts, so no number looks for its end. Two rows' numbers are checked and converted together with SIMD: the decimal point is slid out, and all the digits become one integer. Each column settles on the parser its numbers need: up to 8 characters as `%g` prints, 16, or 32 as `%.17g` does, with exponents or without.
+5. **Floats take the shortest exact path.** Up to 15 digits with a small exponent, which is what LAMMPS writes, take Clinger's path: one exactly rounded division. Up to 19 digits take Eisel–Lemire, one 128-bit multiply by a tabulated power of five, or on arm64 two divisions with an exact remainder between them, for two numbers at once. Only longer numbers fall back to `strtod`.
 6. **Only what is asked for is parsed.** Each read plans the columns it needs and skips the rest. `timeseries(group)` drops a row as soon as its id says it is not wanted.
 7. **Rows go straight to their place.** When ids are 1..N, as LAMMPS writes them, each row is written at its final index while parsing, so there is no sort; other ids are sorted after.
 8. **Conversions happen while parsing.** Scaled coordinates, image unwrapping and the origin shift are done on each row in C, as it is parsed.
-9. **Frames are parsed in parallel.** `timeseries` hands frames to every core; the C core releases the GIL and a file can be read by many threads at once.
+9. **Frames are parsed in parallel.** `timeseries` hands frames to every core, and small ones many at a time; the C core releases the GIL and a file can be read by many threads at once.
 
-None of this changes a value. Every fast path has a slow reference it must equal, bit for bit: the SIMD scanner against the scalar one, the parser against `strtod`, the conversions against LAMMPS's formulas. `make fuzz` checks hundreds of millions of cases, and the tests read every case with the SIMD and the scalar scanner.
+None of this changes a value. Every fast path has a slow reference it must equal, bit for bit: the SIMD scanner against the scalar one, the parsers against `strtod`, the conversions against LAMMPS's formulas. `scripts/check.sh -f` checks hundreds of millions of cases, and the tests read every case with the SIMD and the scalar scanner.
 
 ## How it is built
 
@@ -218,12 +224,13 @@ For working on trajet:
 ```bash
 make                # the portable library, into trajet/
 make native         # the same, tuned for this CPU (-march=native); make -B undoes it
-make test           # every test, with the SIMD scanner and then the scalar one
-make fuzz           # SIMD scanner against scalar; parser against strtod and benchmark/data
 make benchmark      # benchmark/benchmark.py; see benchmark/README.md
 make profile        # perf profile of one read, into benchmark/profile/profile.txt
 make dist           # the sdist and wheel pip would build, into dist/
 make clean
+
+scripts/check.sh    # every test and fuzzer, with gcc and clang; -h lists flags to pick some
+scripts/ipb.sh      # CPU cycles and instructions per row and per byte
 ```
 
 `make profile` builds with the usual flags plus debug symbols, so small helpers are inlined and count towards the function that calls them: use it to see where time goes, and the benchmark to see how fast it is. `make -C benchmark 5gb` writes a melt dump of any size. `python3 src/pow5.py > src/pow5.h` regenerates the Eisel–Lemire table.
@@ -247,6 +254,7 @@ make clean
 | `tj_read_int(...)` | the same as exact int64 |
 | `tj_read_ids(file, i, cols, n_cols, ids, n_ids, out, &line)` | only the atoms with these ascending ids |
 | `tj_read_positions(file, i, cols, n_cols, flags, ids, n_ids, out, rows, &line)` | real positions, converted while parsing; `flags`: `TJ_SCALED`, `TJ_SHIFT` (subtract the box origin); `ids` NULL for every atom |
+| `tj_read_run(file, first, step, count, cols, n_cols, flags, ids, rows, out)` | many frames in one call, for small ones; returns how many it read, stopping early at one that fails or whose atom count or columns differ from the first's, for the calls above to read or explain. `flags` as `tj_read_positions`, or -1 for the columns as they are |
 | `tj_read_text(file, i, col, sort, out, width, rows, &longest, &line)` | one column as text, `width` bytes per row (a multiple of 8), NUL-padded; `TJ_EWIDTH` and the longest length when it does not fit |
 | `tj_parse_f64(text, n, &value)` | parses one number the way atom values are parsed; 1 if it is one |
 | `tj_simd(enable)` | SIMD scanner on (1) or off (0); -1 asks |
@@ -265,7 +273,7 @@ make clean
     benchmark/            benchmark against MDAnalysis, ASE, OVITO and mdapy
     Porting/              moving from MDAnalysis, ASE, OVITO or a hand-written reader
     examples/             MSD, RDF and temperature from a dump
-    scripts/              version bump, local checks, CI on a branch, release, zig wheels
+    scripts/              version bump, local checks, cycles per byte, CI on a branch, release, zig wheels
     conda/                conda recipe
     setup.py              builds the C core for pip
 

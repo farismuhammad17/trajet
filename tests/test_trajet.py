@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +25,8 @@ import trajet
 from make_dump import write_dump
 
 TMP_DIR = tempfile.mkdtemp()
+# Windows can't delete a dump that is still mapped, so those stay
+atexit.register(shutil.rmtree, TMP_DIR, ignore_errors=True)
 passed = 0
 
 def check(name: str, **kw) -> None:
@@ -96,6 +100,57 @@ for seed in range(40):
         no_final_newline=bool(rng.integers(2)),
     )
 
+def new_path(name: str) -> str:
+    "A dump not written before: Windows can't overwrite one that is still mapped"
+    new_path.count += 1
+    return os.path.join(TMP_DIR, f"{name}_{new_path.count}.lammpstrj")
+
+new_path.count = 0
+
+# Rows are read 64 at a time and numbers two at a time: every size around that, in the number
+# styles that pair, that never do, and mixed, with ids in order, shuffled, with gaps and absent.
+# Then one bad row, wherever it is, is the row named
+def write_rows(path: str, header: str, rows: list[str]) -> None:
+    with open(path, "w") as f:
+        f.write(f"ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n{len(rows)}\n"
+                "ITEM: BOX BOUNDS pp pp pp\n0 50\n0 50\n0 50\n"
+                f"ITEM: ATOMS {header}\n" + "".join(row + "\n" for row in rows))
+
+def mixed(value: float) -> str:
+    return ("%g", "%.17g", "%.3f", "%e", "%.0f", "%.8f")[int(abs(value) * 1e6) % 6] % value
+
+rng = np.random.default_rng(64)
+for n in (1, 2, 3, 63, 64, 65, 127, 128, 129, 200):
+    for style in ("%g", "%.8f", "%.17g", mixed):
+        write = style if callable(style) else style.__mod__
+        values = rng.normal(0, 1, (n, 4)) * [1, 10, 1000, 0.01]
+        text = [[write(v) for v in row] for row in values]
+        for ids in (np.arange(1, n + 1), rng.permutation(n) + 1, rng.permutation(n) * 3 + 5, None):
+            lead = [""] * n if ids is None else [f"{i} " for i in ids]
+            path = new_path("batches")
+            write_rows(path, ("" if ids is None else "id ") + "x y z q",
+                       [lead[r] + " ".join(text[r]) for r in range(n)])
+            order = np.arange(n) if ids is None else np.argsort(ids)
+            truth = np.array([[float(v) for v in row] for row in text])[order]
+            u = trajet.Universe(path, cache_index=False)
+            assert u.trajectory.timeseries(columns=["x", "y", "z", "q"])[0].tobytes() \
+                   == truth.tobytes(), (n, style)
+            assert u.trajectory.timeseries()[0].tobytes() == truth[:, :3].tobytes(), (n, style)
+
+for n, bad in ((1, 0), (64, 63), (65, 64), (130, 0), (130, 63), (130, 64), (130, 129)):
+    for fault in ("{} 1.5 2.5x 3.5", "{} 1.5 2.5", "{} 1.5 2.5 3.5 4.5", "{}.5 1.5 2.5 3.5"):
+        rows = [f"{r + 1} 1.5 2.5 3.5" for r in range(n)]
+        rows[bad] = fault.format(bad + 1)
+        path = new_path("batches")
+        write_rows(path, "id x y z", rows)
+        try:
+            trajet.Universe(path, cache_index=False).trajectory.timeseries()
+        except trajet.TrajetError as e:
+            assert f"line {bad + 10})" in str(e), (n, bad, fault, e)
+        else:
+            raise AssertionError((n, bad, fault))
+passed += 1
+
 # More columns named than the rows have, in the second frame
 path = os.path.join(TMP_DIR, "bad.lammpstrj")
 write_dump(path)
@@ -109,7 +164,7 @@ with open(path, "w") as f:
 
 u = trajet.Universe(path)
 try:
-    u.trajectory[1]
+    u.trajectory[1].positions
     raise AssertionError("row with missing column should fail")
 except trajet.TrajetError:
     pass
@@ -225,7 +280,7 @@ with open(path, "w") as f:
 
 first_row_line = text[:second].count("\n") + 2
 try:
-    trajet.Universe(path).trajectory[1]
+    trajet.Universe(path).trajectory[1].positions
     raise AssertionError("bad row should fail")
 except trajet.TrajetError as e:
     assert f"line {first_row_line})" in str(e), str(e)
@@ -1474,6 +1529,228 @@ for _ in range(50):
         got = list(pool.map(lambda _: reader.ts.positions.tobytes(), range(8)))
     assert got == [want] * 8
 
+# Atoms picked by id, in batches: the same as taking them from the whole frame, whatever the ids,
+# the order and the numbers, with errors in the rows asked for and in the others
+rng = np.random.default_rng(11)
+STYLES = ("{:.6g}", "{:.8f}", "{:.17g}", "{:.0f}")
+
+def write_picking(ids: np.ndarray, style: str, id_last: bool = False) -> list[str]:
+    global picking
+    picking = new_path("picking")
+    names = ["id", "x", "y", "z", "ix", "iy", "iz", "q"]
+    rows = []
+    for atom in ids:
+        row = [str(atom), *(style.format(v) for v in rng.normal(size=3) * 9),
+               *map(str, rng.integers(-2, 3, 3)), style.format(rng.normal())]
+        rows.append(" ".join(row[1:] + row[:1] if id_last else row))
+    write_rows(picking, " ".join(names[1:] + names[:1] if id_last else names), rows)
+    return rows
+
+def pick(ids: list, columns: list[str] = ["x", "z", "q"]) -> np.ndarray:
+    reader = trajet.Universe(picking, cache_index=False).trajectory
+    return reader.read_columns(0, columns, ids=np.array(ids, dtype=np.int64))
+
+for n in (1, 2, 63, 64, 65, 127, 128, 129, 400):
+    for ids in (np.arange(1, n + 1), np.arange(n) - n // 2, np.arange(n) * 15 + 10**9,
+                np.arange(n) * 10**6 + 3, np.unique(rng.integers(-n, 9 * n, n))):
+        for style in STYLES:
+            write_picking(rng.permutation(ids), style, id_last=n % 2 == 0)
+            for options in ({}, {'unwrap_images': True}, {'absolute_coordinates': True}):
+                reader = trajet.Universe(picking, cache_index=False, **options)
+                whole = reader.trajectory.timeseries()
+                table = reader.trajectory.read_columns(0, ["x", "z", "q"])
+                for share in (0.02, 0.5, 1.0):
+                    at = np.flatnonzero(rng.random(len(ids)) < share)
+                    got = reader.trajectory.timeseries(reader.atoms[at])
+                    assert got.tobytes() == whole[:, at].tobytes(), (n, style, options, share)
+                    got = reader.trajectory.read_columns(0, ["x", "z", "q"], ids=ids[at])
+                    assert got.tobytes() == table[at].tobytes(), (n, style, share)
+
+for bad in (0, 63, 64, 130, 199):
+    for column, asked_only in ((1, True), (0, False)):
+        rows = write_picking(np.arange(1, 201), "{:.6g}")
+        fields = rows[bad].split()
+        fields[column] += "x"
+        rows[bad] = " ".join(fields)
+        picking = new_path("picking")
+        write_rows(picking, "id x y z ix iy iz q", rows)
+        others = [k for k in range(1, 201) if k != bad + 1]
+        for ids, broken in ((others, not asked_only), (range(1, 201), True)):
+            try:
+                assert pick(ids).shape == (len(ids), 3) and not broken, (bad, column)
+            except trajet.TrajetError as e:
+                assert broken and f"line {bad + 10})" in str(e), (bad, column, e)
+
+# An id twice is an error only if it is asked for, as is one that is not there
+write_picking(np.array([*range(1, 101), 7]), "{:.6g}")
+assert pick([6, 8]).shape == (2, 3)
+for ids, text in (([6, 7, 8], "repeated"), ([6, 101], "not in this frame"),
+                  ([-2**61, 2**61], "not in this frame")):
+    try:
+        pick(ids)
+        raise AssertionError(f"ids {ids} were read")
+    except trajet.TrajetError as e:
+        assert text in str(e), e
+assert pick([]).shape == (0, 3)
+passed += 1
+
+# positions, velocities and forces are parsed when asked for, and from then on at every move
+import copy
+import itertools
+import pickle
+
+GROUP_NAMES = ("positions", "velocities", "forces")
+
+def write_groups(coords: str = "x y z ix iy iz", bad: str | None = None) -> str:
+    "The path of a dump of 5 frames; the last atom of frame 2 has a word in column bad"
+    path = new_path("on_demand")
+    names = f"id {coords} vx vy vz fx fy fz c_pe".split()
+    rng = np.random.default_rng(5)
+    with open(path, "w") as f:
+        for frame in range(5):
+            f.write(f"ITEM: TIMESTEP\n{frame}\nITEM: NUMBER OF ATOMS\n70\n"
+                    f"ITEM: BOX BOUNDS pp pp pp\n-1.5 9\n0.25 7\n0 9\nITEM: ATOMS {' '.join(names)}\n")
+            for atom in rng.permutation(70) + 1:
+                row = [str(atom), *(f"{v:.6g}" for v in rng.normal(size=len(names) - 1))]
+                for k, name in enumerate(names):
+                    if name in ("ix", "iy", "iz"):
+                        row[k] = str(rng.integers(-2, 3))
+                f.write(" ".join(row) + "\n")
+    if bad:
+        lines = open(path).read().split("\n")
+        at = 3 * 79 - 1
+        row = lines[at].split()
+        row[names.index(bad)] = "oops"
+        lines[at] = " ".join(row)
+        path = new_path("on_demand")
+        open(path, "w").write("\n".join(lines))
+    return path
+
+def reads_of(reader) -> list:
+    "What is parsed from now on, as (frame, groups)"
+    reads, source = [], reader._ts._source
+    for one in (reader, source):
+        def spy(plan, groups, arrays, extras=(), read=one._read_groups):
+            if groups or extras:
+                reads.append((plan.index, *groups))
+            return read(plan, groups, arrays, extras)
+        one._read_groups = spy
+    return reads
+
+for coords, options in (("x y z ix iy iz", {}), ("x y z", {'absolute_coordinates': True}),
+                        ("x y z ix iy iz", {'unwrap_images': True}), ("xs ys zs", {}),
+                        ("x y z", {'additional_columns': ["c_pe", "vx"]})):
+    on_demand = write_groups(coords)
+    fresh = lambda path=on_demand: trajet.Universe(path, cache_index=False, **options).trajectory
+    want = {'positions': fresh().timeseries(),
+            'velocities': fresh().timeseries(columns="velocities"),
+            'forces': fresh().timeseries(columns="forces")}
+    pe = fresh().timeseries(columns="c_pe")[:, :, 0]
+    for path in (on_demand, compressed_copies(on_demand)[0]):
+        for size in range(4):
+            for asked in itertools.combinations(GROUP_NAMES, size):
+                reader = fresh(path)
+                for ts in reader:
+                    assert ts.has_positions and ts.has_velocities and ts.has_forces
+                    for name in asked:
+                        assert getattr(ts, name).tobytes() == want[name][ts.frame].tobytes(), \
+                            (coords, options, asked, name, ts.frame)
+                    if 'additional_columns' in options:
+                        assert np.array_equal(ts.data["c_pe"], pe[ts.frame])
+                        assert np.array_equal(ts.data["vx"], want['velocities'][ts.frame, :, 0])
+                    assert ts._used == set(asked)
+
+on_demand = write_groups()
+opened_groups = lambda path=None: trajet.Universe(path or on_demand, cache_index=False).trajectory
+first, vel = opened_groups().timeseries(), opened_groups().timeseries(columns="velocities")
+
+reader = opened_groups()
+reads = reads_of(reader)
+for ts in reader:
+    pass
+assert reads == []
+for ts in reader:
+    ts.positions, ts.positions
+assert reads == [(k, "positions") for k in (0, 1, 2, 3, 4, 0)], reads    # Then rewinds
+reads.clear()
+reader[3].velocities
+reader[4]
+assert reads == [(3, "positions"), (3, "velocities"), (4, "positions", "velocities")], reads
+
+# An array handed out follows the Timestep, asked for again or not; so does one put there
+reader = opened_groups()
+held = reader.ts.positions
+for ts in reader:
+    assert np.array_equal(held, first[ts.frame])
+assert reader.ts.positions is held
+for mine in (np.zeros((70, 3), dtype=np.float32), np.zeros((70, 6))[:, ::2],
+             np.zeros((70, 3), order="F")):
+    reader[1].positions = mine
+    assert reader.ts.positions is mine and not mine.any()
+    reader[2]
+    assert reader.ts.positions is mine and np.array_equal(mine, first[2].astype(mine.dtype))
+reader = opened_groups()
+reader.ts.positions += 1
+assert np.array_equal(reader.ts.positions, first[0] + 1)
+assert np.array_equal(reader[0].positions, first[0])
+
+# After closing, with the reader gone, and in copies
+reader = opened_groups()
+ts = reader[3]
+reader.close()
+assert np.array_equal(ts.velocities, vel[3]) and np.array_equal(ts.positions, first[3])
+assert np.array_equal(opened_groups()[2].velocities, vel[2])
+reader = opened_groups()
+for clone in (copy.copy, copy.deepcopy, lambda ts: pickle.loads(pickle.dumps(ts))):
+    kept = clone(reader[1])
+    assert kept.frame == 1 and kept.data == reader.ts.data
+    assert np.array_equal(kept.positions, first[1]) and np.array_equal(kept.velocities, vel[1])
+kept = copy.deepcopy(reader[1])
+reader[2]
+assert np.array_equal(kept.positions, first[1]) and np.array_equal(reader.ts.positions, first[2])
+
+# Nothing holds the file once the reader and its Timestep are gone, without waiting for gc
+gc.disable()
+try:
+    reader = opened_groups()
+    reader[1].positions
+    files = weakref.ref(reader._files)
+    del reader
+    assert files() is None
+finally:
+    gc.enable()
+
+# A bad number is an error when its group is asked for, and leaves the frame before whole
+on_demand = write_groups(bad="vz")
+for path in (on_demand, compressed_copies(on_demand)[0]):
+    reader = opened_groups(path)
+    assert len([ts.positions for ts in reader]) == 5
+    try:
+        reader[2].velocities
+        raise AssertionError("a word in vz was read")
+    except trajet.TrajetError as e:
+        assert "frame 2" in str(e) and "'vz'" in str(e), e
+    reader = opened_groups(path)
+    held = reader[1].velocities
+    good = held.copy()
+    try:
+        reader[2]
+        raise AssertionError("a word in vz was read at a move")
+    except trajet.TrajetError as e:
+        assert "frame 2" in str(e), e
+    assert reader.frame == reader.ts.frame == 1 and reader.ts.data['step'] == 1
+    assert np.array_equal(reader.ts.velocities, good) and reader.ts.velocities is held
+    assert np.array_equal(reader[3].velocities, opened_groups()[3].velocities)
+
+# Threads asking for different groups at once
+on_demand = write_groups()
+for _ in range(30):
+    ts = opened_groups()[1]
+    with ThreadPoolExecutor(6) as pool:
+        got = list(pool.map(lambda name: getattr(ts, name).tobytes(), GROUP_NAMES[:2] * 3))
+    assert got == [first[1].tobytes(), vel[1].tobytes()] * 3
+passed += 1
+
 # What the header shows is still an error on opening
 try:
     trajet.Universe(lazy, cache_index=False, unwrap_images=True)
@@ -1499,5 +1776,190 @@ for values in ([], [b""], [b"", b""], [b"C", b"Na", b""], ["é".encode(), b"abc"
         want = np.char.decode(raw, "utf-8")
         got = decode(raw)
         assert got.dtype == want.dtype and got.tolist() == want.tolist(), (values, got, want)
+
+# timeseries of other columns: what reading them frame by frame gives, however it is asked for
+def fails(error: type, text: str, call) -> None:
+    try:
+        call()
+    except error as e:
+        assert text in str(e), (text, e)
+        return
+    raise AssertionError(f"expected {error.__name__}: {text}")
+
+names = ["id", "type", "x", "y", "z", "vx", "vy", "vz", "fx", "fy", "fz", "c_pe"]
+sets = [(["vx", "vy", "vz"], "velocities"), (["fx", "fy", "fz"], "forces"), (["c_pe"], "c_pe"),
+        (["c_pe", "z", "vx", "type", "id"], ["c_pe", "z", "vx", "type", "id"]),
+        (["c_pe", "vx", "vy", "vz"], ["c_pe", "velocities"])]
+for case, kw in enumerate(({}, {'id_gaps': True, 'triclinic': True}, {'crlf': True},
+                           {'columns': names[1:], 'shuffle': False})):
+    # A file each: Windows can't overwrite one still mapped
+    moving = os.path.join(TMP_DIR, f"moving_{case}.lammpstrj")
+    kw = {'n_frames': 20, 'n_atoms': 30, 'columns': names, **kw}
+    truth = write_dump(moving, seed=case, **kw)
+    # With gaps every frame has other ids, so only all atoms are in each
+    groups = [slice(None)] if "id_gaps" in kw else [slice(None), slice(4, 20, 3), [7, 2, 7, 0], [5]]
+    split = os.path.join(TMP_DIR, f"parts_{case}.%.lammpstrj")
+    targets = [moving, *compressed_copies(moving)]
+    if "id" in kw['columns']:
+        rng = np.random.default_rng(case)
+        shares = [split_frame(frame, 3, rng) for frame in frames_of(moving)]
+        for proc in range(3):
+            with open(split.replace("%", str(proc)), "w") as f:
+                f.write("".join(share[proc] for share in shares))
+        targets.append(split)
+
+    for target in targets:
+        for wanted, asked in sets:
+            if not set(wanted) <= set(truth[0]['columns']):
+                continue
+            at = [truth[0]['columns'].index(name) for name in wanted]
+            want = np.stack([frame['table'][:, at] for frame in truth])
+            for threads in (1, 4):
+                def read(group=None, **more):
+                    u = trajet.Universe(target, cache_index=False)
+                    atoms = None if group is None else u.atoms[group]
+                    return u.trajectory.timeseries(atoms, columns=asked, threads=threads, **more)
+
+                assert read().tobytes() == want.tobytes(), (target, asked)
+                for group in groups:
+                    assert np.array_equal(read(group, start=3, stop=17, step=4),
+                                          want[3:17:4][:, group]), (target, asked, group)
+                for order in ("afc", "caf", "fca"):
+                    axes = ["fac".index(axis) for axis in order]
+                    assert np.array_equal(read(order=order), want.transpose(axes)), order
+                out = np.full(want.shape, np.nan, dtype=np.float32)
+                assert read(out=out) is out and np.array_equal(out, want.astype(np.float32))
+                fails(ValueError, "out must have shape", lambda: read(out=np.empty((20, 30, 9))))
+
+        # The current frame's own arrays, and positions, are the same as ever
+        u = trajet.Universe(target, cache_index=False)
+        vel = u.trajectory.timeseries(columns="velocities")
+        force = u.trajectory.timeseries(columns="forces")
+        for ts, xyz in zip(u.trajectory, u.trajectory.timeseries()):
+            assert ts.velocities.tobytes() == vel[ts.frame].tobytes()
+            assert ts.forces.tobytes() == force[ts.frame].tobytes()
+            assert ts.positions.tobytes() == xyz.tobytes()
+
+    t = trajet.Universe(moving, cache_index=False).trajectory
+    for bad in ([], ["vx", "vx"], ["velocities", "vy"], "", ["positions"]):
+        fails((KeyError if bad == "" else ValueError), "", lambda: t.timeseries(columns=bad))
+    fails(KeyError, "'nope' not in frame 0", lambda: t.timeseries(columns=["vx", "nope"]))
+
+# As the file has them: a scaled column is not converted, nor an origin subtracted
+scaled = os.path.join(TMP_DIR, "scaled_columns.lammpstrj")
+truth = write_dump(scaled, columns=("id", "xs", "ys", "zs"), triclinic=True)
+got = trajet.Universe(scaled, cache_index=False).trajectory.timeseries(columns=["xs", "ys", "zs"])
+assert got.tobytes() == np.stack([frame['table'][:, 1:] for frame in truth]).tobytes()
+
+# Atoms that come and go: an error, or the group's rows
+varied = os.path.join(TMP_DIR, "varied_columns.lammpstrj")
+truth = write_dump(varied, n_frames=6, n_atoms=40, columns=names, varying_atoms=True, seed=3)
+u = trajet.Universe(varied, cache_index=False)
+fails(trajet.TrajetError, "atom count changes",
+      lambda: u.trajectory.timeseries(columns="velocities"))
+got = u.trajectory.timeseries(u.atoms[:20], columns="velocities")
+assert np.array_equal(got, np.stack([frame['table'][:20, 5:8] for frame in truth]))
+
+# Text says so; so does a column that later frames lack
+t = trajet.Universe(lazy, cache_index=False).trajectory
+fails(trajet.TrajetError, "'element' (it holds text", lambda: t.timeseries(columns="element"))
+fails(trajet.TrajetError, "'element' (it holds text",
+      lambda: t.timeseries(columns=["x", "element"]))
+frames = frames_of(moving)
+frames[9] = frames[9].replace("c_pe", "c_ke")
+fewer = os.path.join(TMP_DIR, "fewer.lammpstrj")
+with open(fewer, "w") as f:
+    f.write("".join(frames))
+t = trajet.Universe(fewer, cache_index=False).trajectory
+fails(KeyError, "'c_pe' not in frame 9", lambda: t.timeseries(columns="c_pe"))
+
+# A data file has velocities only
+u = trajet.Universe(SMALL_DATA)
+want = u.trajectory.ts.velocities
+assert np.array_equal(u.trajectory.timeseries(columns="velocities"), want[None])
+assert np.array_equal(u.trajectory.timeseries(u.atoms[3:9], columns=["vz", "vx"], order="afc"),
+                      want[3:9][:, None, [2, 0]])
+assert u.trajectory.timeseries(start=1).shape == (0, len(want), 3)
+fails(KeyError, "'fx' not in the data file", lambda: u.trajectory.timeseries(columns="forces"))
+
+# Small frames are read many to a call: the same as one at a time, wherever a frame differs from
+# the ones before it, over steps, threads, files and selections
+def one_by_one(u, group=None, start=None, stop=None, step=None) -> np.ndarray:
+    picked = slice(None) if group is None else group.indices
+    return np.stack([ts.positions[picked].copy() for ts in u.trajectory[start:stop:step]])
+
+for columns, options in ((("id", "type", "x", "y", "z"), {}),
+                         (("id", "xs", "ys", "zs"), {}),
+                         (("x", "y", "z", "id", "vx"), {'absolute_coordinates': True}),
+                         (("id", "x", "y", "z", "ix", "iy", "iz"), {'unwrap_images': True})):
+    for triclinic in (False, True):
+        path = new_path("runs")
+        write_dump(path, n_frames=150, n_atoms=7, columns=columns, triclinic=triclinic, seed=5)
+        u = trajet.Universe(path, cache_index=False, **options)
+        for steps in ({}, {'start': 3, 'stop': 140, 'step': 7},
+                      {'step': -3}):
+            want = one_by_one(u, **steps)
+            for threads in (1, 3, 40):
+                got = u.trajectory.timeseries(threads=threads, **steps)
+                assert got.tobytes() == want.tobytes(), (columns, triclinic, steps, threads)
+        group = u.atoms[2:5]
+        got = u.trajectory.timeseries(group, threads=2)
+        assert got.tobytes() == one_by_one(u, group).tobytes()
+
+# Frames whose columns move, or that are of another file
+path = new_path("runs")
+write_dump(path, n_frames=60, n_atoms=7, columns=("id", "x", "y", "z"), seed=6)
+frames = frames_of(path)
+for k in (0, 17, 18, 40, 59):
+    lines = frames[k].splitlines()
+    rows = [f"{z} {i} {x} {y}" for i, x, y, z in map(str.split, lines[9:])]
+    frames[k] = "\n".join([*lines[:8], "ITEM: ATOMS z id x y", *rows, ""])
+moved = new_path("runs")
+with open(moved, "w") as f:
+    f.write("".join(frames))
+u, v = (trajet.Universe(p, cache_index=False) for p in (path, moved))
+for threads in (1, 2):
+    assert v.trajectory.timeseries(threads=threads).tobytes() == one_by_one(u).tobytes()
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")     # Repeated timesteps
+    both = trajet.Universe([path, moved], cache_index=False)
+assert both.trajectory.timeseries(threads=2).tobytes() == one_by_one(both).tobytes()
+
+# A bad row in the middle of a run is the one named
+frames[33] = frames[33].replace(frames[33].splitlines()[11], "3 1 x 2", 1)
+bad = new_path("runs")
+with open(bad, "w") as f:
+    f.write("".join(frames))
+u = trajet.Universe(bad, cache_index=False)
+line = sum(frame.count("\n") for frame in frames[:33]) + 12
+for threads in (1, 4):
+    fails(trajet.TrajetError, f"frame 33, line {line}",
+          lambda: u.trajectory.timeseries(threads=threads))
+
+# With many columns after those read, the rest are counted, not listed: the same values, and a
+# row with one too few or too many is still an error
+rng = np.random.default_rng(8)
+for n_columns, n_atoms in ((60, 1), (60, 130), (900, 90), (9000, 3)):
+    names = ["id", "x", "y", "z", *(f"c{k}" for k in range(n_columns - 4))]
+    table = rng.normal(size=(n_atoms, n_columns))
+    rows = [" ".join([str(k + 1), *(f"{v:g}" for v in table[k, 1:])])
+            for k in rng.permutation(n_atoms)]
+    header = " ".join(names)
+    path = new_path("many_columns")
+    write_rows(path, header, rows)
+    want = np.array([[float(v) for v in row.split()] for row in rows])
+    want = want[np.argsort(want[:, 0])]
+    t = trajet.Universe(path, cache_index=False).trajectory
+    for some in (["x", "y", "z"], ["z", "id"], names[-2:], names):
+        columns = [names.index(name) for name in some]
+        assert np.array_equal(t.read_columns(0, some), want[:, columns])
+    odd = np.arange(1, n_atoms + 1, 2)
+    assert np.array_equal(t.read_columns(0, ["y"], ids=odd), want[::2, 2:3])
+
+    for changed in (rows[-1] + " 1", rows[-1].rsplit(" ", 1)[0]):
+        path = new_path("many_columns")
+        write_rows(path, header, [*rows[:-1], changed])
+        fails(trajet.TrajetError, f"line {n_atoms + 9}",
+              lambda: trajet.Universe(path, cache_index=False).trajectory.read_columns(0, ["x"]))
 
 print(f"all {passed} generated cases + error cases passed")

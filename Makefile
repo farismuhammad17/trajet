@@ -42,18 +42,12 @@ native:
 dist:
 	$(PYTHON) -m build
 
-fuzz: tests/fuzz_parse tests/fuzz_scan
-	tests/fuzz_scan 2000000
-	tests/fuzz_parse 10000000 $(wildcard benchmark/data/*.lammpstrj)
-
+# scripts/check.sh builds and runs these, and the tests
 tests/fuzz_parse: tests/fuzz_parse.c src/parse.h src/pow5.h
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -o $@ tests/fuzz_parse.c -lm
 
 tests/fuzz_scan: tests/fuzz_scan.c src/scan.h
 	$(CC) $(CFLAGS) -o $@ tests/fuzz_scan.c
-
-test: $(LIB)
-	$(PYTHON) tests/run_tests.py
 
 benchmark: $(LIB)
 	$(PYTHON) benchmark/benchmark.py
@@ -70,25 +64,9 @@ profile:
 	cat $(PROFILE_DIR)/profile.txt
 	@echo "wrote $(PROFILE_DIR)/profile.txt"
 
-# IPB = Instructions per byte
-# Finds the instructions per byte when executing trajet-1 on the 1 GB dump
-IPB_DUMP  ?= benchmark/data/melt_1gb.lammpstrj
-IPB_SMALL ?= benchmark/data/melt_10mb.lammpstrj
-IPB_LIB   ?= trajet-1
-
-count = OPENBLAS_NUM_THREADS=1 perf stat -x, -e instructions:u -- \
-	$(PYTHON) benchmark/benchmark.py --worker $(IPB_LIB) $(1) - 2>&1 >/dev/null | \
-	awk -F, '/instructions/ {print $$1}'
-
-ipb:
-	@big=$$($(call count,$(IPB_DUMP))); small=$$($(call count,$(IPB_SMALL))); \
-	bytes=$$(( $$(stat -c %s $(IPB_DUMP)) - $$(stat -c %s $(IPB_SMALL)) )); \
-	awk -v i=$$((big - small)) -v b=$$bytes \
-		'BEGIN { printf "%.2f instructions per byte\n", i / b }'
-
 clean:
 	rm -f trajet/_trajet.so trajet/_trajet.dylib trajet/_trajet.dll
 	rm -f tests/fuzz_parse tests/fuzz_scan
 	rm -rf build dist *.egg-info
 
-.PHONY: all native dist test fuzz benchmark profile ipb clean
+.PHONY: all native dist benchmark profile clean

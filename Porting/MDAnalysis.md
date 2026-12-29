@@ -104,7 +104,7 @@ trajet adds whole box vectors in LAMMPS's order (`Domain::unmap`), so it matches
 - **No `id` column**: MDAnalysis cannot build its topology and raises. trajet numbers atoms 1, 2, ... in file order.
 - **Truncated last frame** (a run that stopped mid-write): trajet drops it and counts it in `trajectory.truncated_frames`.
 - **Frame cursor**: the same. Both open on frame 0, `trajectory[i]` moves to frame i, and a finished loop over the trajectory rewinds to frame 0.
-- **`timeseries`**: the same `(frames, atoms, 3)` shape and `start`, `stop`, `step`, `order` arguments. trajet adds `out=` (fill your own array or memmap) and `threads=`.
+- **`timeseries`**: the same `(frames, atoms, 3)` shape and `start`, `stop`, `step`, `order` arguments. trajet adds `out=` (fill your own array or memmap), `threads=`, and `columns=`, which reads `"velocities"`, `"forces"` or any columns of the dump instead of positions; in MDAnalysis those take a loop over the frames, which works here too.
 - **Multiple files**: MDAnalysis chains a list of files in the order given. trajet does the same for a list, and also takes LAMMPS's own name patterns: `dump.*.lammpstrj` (ordered by the timestep inside each frame, not by file name; a repeated timestep is an error) and `dump.%.lammpstrj` (per-processor files merged into one frame per timestep), which MDAnalysis does not read.
 
 ### Topology and data files

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import copy
 import ctypes
 import itertools
 import operator
@@ -12,8 +13,10 @@ import os
 import re
 import threading
 import warnings
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -25,6 +28,7 @@ from trajet.files import DumpFiles, default_threads, index_path, is_pattern, lin
 TJ_SCALED = 1  # tj_read_positions flags
 TJ_SHIFT = 2
 GROW_FROM = 16  # Frames timeseries makes room for at first, when they are not counted
+RUN_ATOMS = 100_000     # Atoms, about, that one call reads when frames are small
 
 # "auto" takes the first one a frame has
 COORDINATE_CONVENTIONS = {
@@ -36,12 +40,24 @@ COORDINATE_CONVENTIONS = {
 IMAGE_COLUMNS = ["ix", "iy", "iz"]
 VELOCITY_COLUMNS = ["vx", "vy", "vz"]
 FORCE_COLUMNS = ["fx", "fy", "fz"]
+COLUMN_GROUPS = {"velocities": VELOCITY_COLUMNS, "forces": FORCE_COLUMNS}
 
 # Left out of additional_columns=True, as in MDAnalysis
 MDANALYSIS_COLUMNS = {"id", *VELOCITY_COLUMNS, *FORCE_COLUMNS,
                       *(name for group in COORDINATE_CONVENTIONS.values() for name in group)}
 
 SELECTION_RANGE = re.compile(r"^(-?\d+)(?:[:-](-?\d+))?$")
+
+def column_names(columns: str | list[str]) -> list[str]:
+    "timeseries's columns=, with velocities and forces spelled out"
+    asked = [columns] if isinstance(columns, str) else list(columns)
+    names = [name for item in asked for name in COLUMN_GROUPS.get(item, [item])]
+    if "positions" in names:
+        raise ValueError("positions are what timeseries reads without columns; as columns, "
+                         "name them as the dump does, such as x y z, to get them unconverted")
+    if not names or len(set(names)) != len(names):
+        raise ValueError(f"columns must name at least one column, and each once, not {columns!r}")
+    return names
 
 def selection_mask(values: np.ndarray, selection: list[str], keyword: str) -> np.ndarray:
     mask = np.zeros(len(values), dtype=bool)
@@ -72,9 +88,6 @@ def box_vectors(box: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         [xz, yz, zhi - zlo],
     ])
     return origin, vectors
-
-def box_dimensions(box: np.ndarray) -> np.ndarray:
-    return vector_dimensions(box_vectors(box)[1])
 
 def vector_dimensions(vectors: np.ndarray) -> np.ndarray:
     "[lx, ly, lz, alpha, beta, gamma] from edge vectors"
@@ -126,33 +139,96 @@ def real_positions_in(coords: np.ndarray, images: np.ndarray | None, scaled: boo
 
     return np.column_stack([x, y, z])
 
+GROUPS = ("positions", "velocities", "forces")
+
+class FramePlan(NamedTuple):
+    "Where a frame's groups are, so that each can be read later"
+    index: int
+    n_atoms: int
+    columns: dict       # Of each of GROUPS, image flags included; empty when it has none
+    scaled: bool
+    shift: bool
+    box: np.ndarray
+
+def group_property(name: str) -> property:
+    def get(ts: "Timestep") -> np.ndarray | None:
+        if name in ts._unread:
+            ts._read(name)
+        ts._used.add(name)
+        return ts._arrays[name]
+
+    def put(ts: "Timestep", values: np.ndarray | None) -> None:
+        ts._arrays[name] = values
+        ts._unread.discard(name)
+        ts._used.add(name)
+
+    return property(get, put)
+
 class Timestep:
-    "The current frame, refilled in place on every move: copy an array to keep it."
-    def __init__(self, dt: float):
+    """
+    The current frame, refilled in place on every move: copy an array to keep it.
+
+    positions, velocities and forces are parsed when first asked for. Every move after that
+    reads the ones asked for so far, all at once, so arrays already handed out follow it.
+    """
+
+    def __init__(self, dt: float, source: "DumpReader | None" = None):
         self.frame = -1
         self.time = 0.0
         self.dt = dt
         self.n_atoms = 0
-        self.positions = None
-        self.velocities = None
-        self.forces = None
         self.dimensions = np.zeros(6)
         self.data = {}
+
+        self._source = source
+        self._plan = None
+        self._arrays = dict.fromkeys(GROUPS)
+        self._unread = set()    # Groups this frame has that were not parsed yet
+        self._used = set()
+        self._lock = threading.Lock()
+
+    positions = group_property("positions")
+    velocities = group_property("velocities")
+    forces = group_property("forces")
 
     def __repr__(self):
         return f"<Timestep {self.frame} with {self.n_atoms} atoms>"
 
+    def __getstate__(self) -> dict:
+        "Copies and pickles hold the whole frame, and nothing of the file"
+        for name in tuple(self._unread):
+            self._read(name)
+        return {**self.__dict__, '_source': None, '_plan': None, '_lock': None,
+                '_arrays': dict(self._arrays), '_unread': set(), '_used': set(self._used)}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state, _lock=threading.Lock())
+
+    def _read(self, name: str) -> None:
+        with self._lock:
+            if name not in self._unread:    # Another thread did
+                return
+            if self._source.closed:
+                with self._source._reopen() as source:
+                    source._read_groups(self._plan, [name], self._arrays)
+            else:
+                self._source._read_groups(self._plan, [name], self._arrays)
+            self._unread.discard(name)
+
     @property
     def has_positions(self) -> bool:
-        return self.positions is not None
+        return self._has("positions")
 
     @property
     def has_velocities(self) -> bool:
-        return self.velocities is not None
+        return self._has("velocities")
 
     @property
     def has_forces(self) -> bool:
-        return self.forces is not None
+        return self._has("forces")
+
+    def _has(self, name: str) -> bool:
+        return name in self._unread or self._arrays[name] is not None
 
 class DumpReader:
     """
@@ -190,17 +266,19 @@ class DumpReader:
         self._image_columns(columns, self._coordinate_columns(columns)[1])      # Its error, now
         self.n_atoms = self._frame_info(0)[1]
 
-        self._ts = Timestep(dt)
-        self._unread = True     # Frame 0 is read when first asked for: timeseries never does
-        self._first_read = threading.Lock()
         self._reopen = lambda: DumpReader(filename, additional_columns, dt,
                                           lammps_coordinate_convention, unwrap_images,
                                           cache_index, absolute_coordinates, chunk_size)
+        # The Timestep reads through a copy that shares the files: with self it would make a
+        # cycle, which holds the file mapped
+        self._ts = Timestep(dt, copy.copy(self))
+        self._unread = True     # Frame 0 is read when first asked for: timeseries never does
+        self._first_read = threading.Lock()
         if self.compressed:
             # At hand now; later the stream would have to start over. A bad row is an error
             # when the frame is asked for, as in a plain dump
             with contextlib.suppress(TrajetError):
-                self._read_frame(0)
+                self._read_frame(0, GROUPS)
 
     @property
     def ts(self) -> Timestep:
@@ -242,12 +320,8 @@ class DumpReader:
     def __exit__(self, *exc):
         self.close()
 
-    def __del__(self):
-        self.close()
-
     def close(self) -> None:
-        if getattr(self, "_files", None):
-            self._files.close()
+        self._files.close()
 
     @property
     def closed(self) -> bool:
@@ -314,7 +388,14 @@ class DumpReader:
     def _name_column(self, index: int, names: list[str], dtype: np.dtype,
                      error: TrajetError) -> TrajetError:
         "Names the column at fault when one fails on its own"
+        text_hint = " (it holds text: read it with read_text)"
         if len(names) < 2:
+            with contextlib.suppress(TrajetError):
+                if self.is_text(names[0], index):
+                    return TrajetError(f"{error} in column {names[0]!r}{text_hint}")
+                if names[0] != "id" and "id" in self.columns(index):
+                    self.read_columns(index, ["id"], dtype=np.int64)    # The rows are whole
+                    return TrajetError(f"{error} in column {names[0]!r}")
             return error
 
         failing = []
@@ -326,7 +407,7 @@ class DumpReader:
         if not failing or len(failing) == len(names):
             return error
 
-        hint = " (it holds text: read it with read_text)" if self.is_text(failing[0], index) else ""
+        hint = text_hint if self.is_text(failing[0], index) else ""
         return TrajetError(f"{error} in column {failing[0]!r}{hint}")
 
     def _read_ids(self, index: int, names: list[str], columns: list[str], ids: np.ndarray,
@@ -403,9 +484,9 @@ class DumpReader:
     def _shift(self) -> bool:
         return not self.absolute_coordinates
 
-    def _shift_in(self, box: np.ndarray) -> bool:
+    def _shifts(self, origin: np.ndarray) -> bool:
         "Subtracting +0.0 changes no bit, so a box at +0.0 is skipped; -0.0 is not"
-        return self._shift and box_vectors(box)[0].tobytes() != bytes(24)
+        return self._shift and origin.tobytes() != bytes(24)
 
     def _frame_info(self, index: int) -> tuple:
         return self._files.info(index)
@@ -436,72 +517,89 @@ class DumpReader:
             raise ValueError("Trajectory must have image flag in order to unwrap.")
         return IMAGE_COLUMNS if convention in ("unscaled", "scaled") else []
 
-    def _read_frame(self, index: int) -> Timestep:
+    def _read_frame(self, index: int, groups: Iterable[str] = ()) -> Timestep:
+        "Moves to a frame, parsing only these groups, those used so far and the extra columns"
         ts = self._ts
         step, n_atoms, box, triclinic = self._frame_info(index)
         columns = self.columns(index)
+        origin, vectors = box_vectors(box)
 
         coords, convention = self._coordinate_columns(columns)
-        images = self._image_columns(columns, convention)
-        velocities = VELOCITY_COLUMNS if set(VELOCITY_COLUMNS) <= set(columns) else []
-        forces = FORCE_COLUMNS if set(FORCE_COLUMNS) <= set(columns) else []
+        plan = FramePlan(index, n_atoms, {
+            'positions': coords + self._image_columns(columns, convention),
+            'velocities': VELOCITY_COLUMNS if set(VELOCITY_COLUMNS) <= set(columns) else [],
+            'forces': FORCE_COLUMNS if set(FORCE_COLUMNS) <= set(columns) else [],
+        }, convention is not None and convention.startswith("scaled"), self._shifts(origin), box)
+
         extras = self._extra_columns(columns)
         texts = [name for name in extras if self.is_text(name, index)]
         extras = [name for name in extras if name not in texts]
+        now = [name for name in GROUPS
+               if plan.columns[name] and (name in ts._used or name in groups)]
 
-        scaled = convention is not None and convention.startswith("scaled")
-        shift = self._shift_in(box)
-        convert = bool(images or scaled or shift)
-        alone = bool(coords) and convert and not (velocities or forces or extras)
-        names = ([] if alone else coords + images) + velocities + forces + extras
-        table = None
-        if names:
-            # Each column once, even if wanted twice
-            unique = list(dict.fromkeys(names))
-            table = self.read_columns(index, unique)
-            if len(unique) != len(names):
-                table = table[:, [unique.index(name) for name in names]]
+        try:
+            data = self._read_groups(plan, now, ts._arrays, extras)
+            for name in texts:
+                data[name] = self.read_text(index, name)
+        except TrajetError:
+            # Still at the frame before, whose arrays may be part overwritten
+            if ts._plan:
+                ts._unread.update(name for name in now if ts._plan.columns[name])
+            raise
 
         ts.frame = index
         ts.n_atoms = n_atoms
         ts.time = step * ts.dt
-        ts.dimensions = box_dimensions(box)
-        ts.data = {'step': step, 'time': step * ts.dt}
-
-        groups = {'positions': None, 'velocities': None, 'forces': None}
-        at = 0 if alone else len(coords) + len(images)
-        if alone:
-            groups['positions'] = self._read_real(index, coords + images, scaled, shift=shift)
-        elif coords:
-            groups['positions'] = real_positions(table[:, 0:3], table[:, 3:6] if images else None,
-                                                 convention, box, shift)
-        if velocities:
-            groups['velocities'] = table[:, at:at + 3]
-            at += 3
-        if forces:
-            groups['forces'] = table[:, at:at + 3]
-            at += 3
-
-        for name, values in groups.items():
-            if values is None:
-                setattr(ts, name, None)
-                continue
-
-            current = getattr(ts, name)
-            if current is None or current.shape != (n_atoms, 3):
-                current = np.empty((n_atoms, 3), dtype=np.float64)
-                setattr(ts, name, current)
-
-            current[:] = values
-
-        for name in extras:
-            ts.data[name] = table[:, at].copy()
-            at += 1
-        for name in texts:
-            ts.data[name] = self.read_text(index, name)
+        ts.dimensions = vector_dimensions(vectors)
+        ts.data = {'step': step, 'time': step * ts.dt, **data}
+        ts._plan = plan
+        ts._unread = {name for name in GROUPS if plan.columns[name] and name not in now}
+        for name in GROUPS:
+            if not plan.columns[name]:
+                ts._arrays[name] = None
 
         self._unread = False
         return ts
+
+    def _read_groups(self, plan: FramePlan, groups: list[str], arrays: dict,
+                     extras: list[str] = ()) -> dict:
+        "Fills the arrays of these groups in one read, and returns the extra columns by name"
+        for name in groups:
+            if arrays[name] is None or arrays[name].shape != (plan.n_atoms, 3):
+                arrays[name] = np.empty((plan.n_atoms, 3), dtype=np.float64)
+
+        convert = plan.scaled or plan.shift or len(plan.columns['positions']) == 6
+        if len(groups) == 1 and not extras:
+            name, = groups
+            array, columns = arrays[name], plan.columns[name]
+            out = array if array.dtype == np.float64 and array.flags.carray else None
+            if name == "positions" and convert:
+                values = self._read_real(plan.index, columns, plan.scaled, out=out,
+                                         shift=plan.shift)
+            else:
+                values = self.read_columns(plan.index, columns, out=out)
+            if out is None:
+                array[:] = values
+            return {}
+
+        # Each column once, even if wanted twice
+        names = [column for name in groups for column in plan.columns[name]]
+        unique = list(dict.fromkeys([*names, *extras]))
+        if not unique:
+            return {}
+        table = self.read_columns(plan.index, unique)
+        at = 0
+        for name in groups:
+            wanted = plan.columns[name]
+            values = table[:, at:at + len(wanted)]
+            at += len(wanted)
+            if name == "positions" and convert:
+                images = values[:, 3:6] if len(wanted) == 6 else None
+                values = real_positions(values[:, 0:3], images,
+                                        "scaled" if plan.scaled else "unscaled", plan.box,
+                                        plan.shift)
+            arrays[name][:] = values
+        return {name: table[:, unique.index(name)].copy() for name in extras}
 
     def __getitem__(self, key: int | slice | list[int]):
         if isinstance(key, slice):
@@ -551,13 +649,17 @@ class DumpReader:
 
     def timeseries(self, atomgroup: "AtomGroup | None" = None, start: int | None = None,
                    stop: int | None = None, step: int | None = None, order: str = "fac",
-                   out: np.ndarray | None = None, threads: int | None = None) -> np.ndarray:
+                   out: np.ndarray | None = None, threads: int | None = None,
+                   columns: str | list[str] | None = None) -> np.ndarray:
         """
         Positions over frames in one array, frames parsed in parallel. With an atomgroup only
         its rows are parsed. out can be any array, a memmap included; a C-contiguous float64
-        one is filled in place.
+        one is filled in place. columns reads those instead, as the dump has them: names from
+        it, "velocities" or "forces"; the last axis is then as long as there are names.
         """
 
+        names = None if columns is None else column_names(columns)
+        width = 3 if names is None else len(names)
         threads = threads or default_threads()
         if threads < 1:
             raise ValueError(f"threads must be >= 1, not {threads}")
@@ -581,7 +683,7 @@ class DumpReader:
             growing = False
 
         room = GROW_FROM if growing else len(indices)
-        shape = tuple((room, n_atoms, 3)[axis] for axis in axes)
+        shape = tuple((room, n_atoms, width)[axis] for axis in axes)
         if out is None:
             out = np.empty(shape, dtype=np.float64)
         elif out.shape != shape:
@@ -589,10 +691,14 @@ class DumpReader:
 
         def fill(k: int, index: int) -> None:
             dest = np.transpose(out, np.argsort(axes))[k]
-            self._read_positions(index, dest, ids, order_back, every_id)
+            self._read_into(index, dest, names, ids, order_back, every_id)
 
         if not growing:
-            self._fill(fill, enumerate(indices), min(threads, max(room, 1)))
+            if (axes == [0, 1, 2] and out.dtype == np.float64 and out.flags.c_contiguous
+                    and order_back is None and not self._files.compressed):
+                self._fill_runs(out, indices, names, ids, fill, threads)
+            else:
+                self._fill(fill, enumerate(indices), min(threads, max(room, 1)))
             return out
 
         # Not counted yet: room is doubled as frames turn up, and what is left given back
@@ -605,6 +711,55 @@ class DumpReader:
             out.resize((room, *shape[1:]), refcheck=False)
         out.resize((done, *shape[1:]), refcheck=False)
         return out
+
+    def _fill_runs(self, out: np.ndarray, indices: range, names: list[str] | None,
+                   ids: np.ndarray | None, fill, threads: int) -> None:
+        """
+        As _fill, but many frames to a call: threads that come back for every small one would
+        mostly wait for each other. What a call leaves, fill reads, or finds the error in.
+        """
+
+        frames = self._files.frames
+        size = max(1, min(RUN_ATOMS // max(self.n_atoms, 1), len(indices) // (4 * threads)))
+        ids = None if ids is None else np.ascontiguousarray(ids, dtype=np.int64)
+
+        def run(k: int, _index: int) -> None:
+            stop = min(k + size, len(indices))
+            while k < stop:
+                parts = [frames[index] for index in indices[k:stop]]
+                k += self._read_run(parts, indices[k], names, ids, out[k:stop])
+                if k < stop:
+                    fill(k, indices[k])
+                    k += 1
+
+        starts = range(0, len(indices), size)
+        self._fill(run, ((k, k) for k in starts), min(threads, max(len(starts), 1)))
+
+    def _read_run(self, parts: list, index: int, names: list[str] | None,
+                  ids: np.ndarray | None, out: np.ndarray) -> int:
+        "How many of these frames, from index on, one call read into out"
+        file, first = parts[0][0]
+        step = parts[1][0][1] - first if len(parts) > 1 else 1
+        if any(len(part) != 1 or part[0] != (file, first + k * step)
+               for k, part in enumerate(parts)):
+            return 0
+
+        columns = self.columns(index)
+        flags = -1
+        if names is None:
+            names, convention = self._coordinate_columns(columns)
+            names = names + self._image_columns(columns, convention)
+            scaled = (convention or "").startswith("scaled")
+            if scaled or self._shift or len(names) == 6:
+                flags = (TJ_SCALED if scaled else 0) | (TJ_SHIFT if self._shift else 0)
+        if not names or not set(names) <= set(columns) or "id" not in columns and ids is not None:
+            return 0
+
+        handle, local, _first_line, _holder = self._files.locate(file, first)
+        cols = np.array([columns.index(name) for name in names], dtype=np.int32)
+        return lib.tj_read_run(handle, local, step, len(parts), cols, len(cols), flags,
+                               None if ids is None else ids.ctypes.data, out.shape[1],
+                               out.ctypes.data)
 
     def _fill(self, fill, jobs, threads: int) -> int:
         "Runs fill(k, index) for every job on that many threads; how many there were"
@@ -643,33 +798,40 @@ class DumpReader:
                 raise error
             return done
 
-    def _read_positions(self, index: int, dest: np.ndarray, ids: np.ndarray | None = None,
-                        order_back: np.ndarray | None = None,
-                        every_id: np.ndarray | None = None) -> None:
-        n_atoms, box = self._frame_info(index)[1:3]
+    def _read_into(self, index: int, dest: np.ndarray, names: list[str] | None = None,
+                   ids: np.ndarray | None = None, order_back: np.ndarray | None = None,
+                   every_id: np.ndarray | None = None) -> None:
+        "A frame's named columns, or its positions, into dest"
+        n_atoms = self._frame_info(index)[1]
         if ids is None and n_atoms != self.n_atoms and every_id is not None:
             ids = every_id
         elif ids is None and n_atoms != self.n_atoms:
             raise TrajetError(f"atom count changes at frame {index} "
                                f"({self.n_atoms} -> {n_atoms})")
 
+        direct = dest.dtype == np.float64 and dest.flags.c_contiguous and order_back is None
+        out = dest if direct else None
+        if names is None:
+            values = self._read_positions(index, ids, out)
+        else:
+            values = self.read_columns(index, names, out=out, ids=ids)
+
+        if not direct:
+            dest[:] = values if order_back is None else values[order_back]
+
+    def _read_positions(self, index: int, ids: np.ndarray | None,
+                        out: np.ndarray | None) -> np.ndarray:
         columns = self.columns(index)
         coords, convention = self._coordinate_columns(columns)
         if not coords:
             raise TrajetError(f"no position columns in frame {index}; available: {columns}")
         images = self._image_columns(columns, convention)
 
-        direct = dest.dtype == np.float64 and dest.flags.c_contiguous and order_back is None
         scaled = convention.startswith("scaled")
-        shift = self._shift_in(box)
+        shift = self._shifts(box_vectors(self._frame_info(index)[2])[0])
         if images or scaled or shift:
-            positions = self._read_real(index, coords + images, scaled, ids,
-                                        out=dest if direct else None, shift=shift)
-        else:
-            positions = self.read_columns(index, coords, out=dest if direct else None, ids=ids)
-
-        if not direct:
-            dest[:] = positions if order_back is None else positions[order_back]
+            return self._read_real(index, coords + images, scaled, ids, out=out, shift=shift)
+        return self.read_columns(index, coords, out=out, ids=ids)
 
 class AtomGroup:
     "Atoms of a Universe; positions and the like come from the current frame."
@@ -868,11 +1030,19 @@ class DataReader:
 
     def timeseries(self, atomgroup: "AtomGroup | None" = None, start: int | None = None,
                    stop: int | None = None, step: int | None = None, order: str = "fac",
-                   out: np.ndarray | None = None, threads: int | None = None) -> np.ndarray:
-        indices = range(*slice(start, stop, step).indices(1))
+                   out: np.ndarray | None = None, threads: int | None = None,
+                   columns: str | list[str] | None = None) -> np.ndarray:
+        values = self.ts.positions
+        if columns is not None:
+            names = column_names(columns)
+            has = VELOCITY_COLUMNS if self.ts.velocities is not None else []
+            missing = [name for name in names if name not in has]
+            if missing:
+                raise KeyError(f"column {missing[0]!r} not in the data file; available: {has}")
+            values = self.ts.velocities[:, [has.index(name) for name in names]]
+
         atoms = slice(None) if atomgroup is None else atomgroup.indices
-        frames = np.stack([self.ts.positions[atoms] for _ in indices]) if len(indices) else \
-            np.empty((0, self.n_atoms if atomgroup is None else len(atomgroup), 3))
+        frames = values[atoms][np.newaxis][slice(start, stop, step)]
         result = np.transpose(frames, ["fac".index(axis) for axis in order])
         if out is None:
             return np.ascontiguousarray(result)

@@ -57,6 +57,9 @@ TJ_API int         tj_read_positions (const tj_file* file, int64_t i, const int3
                                       int32_t n_cols, int flags, const int64_t* ids,
                                       int64_t n_ids, double* out, int64_t capacity_rows,
                                       int64_t* error_line);
+TJ_API int64_t     tj_read_run       (const tj_file* file, int64_t first, int64_t step, int64_t count,
+                                      const int32_t* cols, int32_t n_cols, int flags,
+                                      const int64_t* ids, int64_t rows, double* out);
 TJ_API int         tj_read_text      (const tj_file* file, int64_t i, int32_t col, int sort, char* out,
                                       int32_t width, int64_t capacity_rows, int64_t* longest,
                                       int64_t* error_line);

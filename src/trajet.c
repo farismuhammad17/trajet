@@ -17,7 +17,10 @@
 #define INDEX_MAGIC     "TJINDEX2"     // 1.0 read general triclinic boxes wrongly
 #define INDEX_MIN_AGE   2       // Seconds unchanged before an index is saved
 #define COUNT_BLOCK     65536   // Bytes per newline count, for the threaded index pass
-#define STRIP_BLOCKS    16      // Blocks a thread maps, counts and releases together
+// Blocks a thread maps, counts and releases together, 4 MB: threads releasing pages at once
+// hold each other up, for seconds with 1 MB pieces, and larger ones only take more memory
+#define STRIP_BLOCKS    64
+#define RUN_BYTES       (4 << 20)   // Of small frames mapped together
 
 typedef struct {
     int64_t offset;         // First byte of the frame
@@ -742,6 +745,13 @@ static void frame_box(const tj_frame_t* frame, convert_t* c) {
     c->yz = yz;
 }
 
+/* c, or NULL where it would change no bit: an origin of +0.0 to subtract, but not one of -0.0 */
+static const convert_t* if_needed(const convert_t* c) {
+    static const double zeros[3] = {0.0, 0.0, 0.0};
+    if (!c || c->scaled || c->images) return c;
+    return c->shift && memcmp(c->lo, zeros, sizeof(zeros)) != 0 ? c : NULL;
+}
+
 /*
 The same terms in the same order as LAMMPS (Domain::lamda2x, Domain::unmap), each product
 its own statement so nothing is fused into a differently rounded step.
@@ -813,58 +823,417 @@ static int plan_columns(const int32_t* wanted, int total, int id_col, int with_i
     return n;
 }
 
+#define BATCH       64      // Rows read together
+#define MAX_MISSES  (BATCH / 8)     // Pairs that may miss before a column changes parser
+
 /*
+Where a frame's tokens start, a batch of rows at a time: all of them, or with many columns past
+the last one read, only those up to it, and the rest counted.
+*/
+typedef struct {
+    tokens_t     tokens;
+    scanner_t    rows;          // For the second kind
+    const char** row;           // One row's starts, or NULL for the first kind
+    uint16_t*    starts;        // From tokens.base, stride for each row
+    int          total;         // Tokens a row must have
+    int          stride;
+    int          most;          // Rows read together
+} batches_t;
+
+#define MANY_UNREAD     48      // Columns past the last one read that are better only counted
+
+static void batches_free(batches_t* b) {
+    free(b->starts);
+    free(b->row);
+}
+
+/* need: one past the last column read. 0 on no memory; batches_free either way. */
+static int batches_init(batches_t* b, const tj_file* file, const tj_frame_t* frame, int total,
+                        int need) {
+    const char* p   = file->data + frame->atoms_offset;
+    const char* end = file->data + frame->end;
+    int some = total - need >= MANY_UNREAD;
+    *b = (batches_t) {.total = total, .stride = some ? need + 1 : total};
+    tokens_init(&b->tokens, p, end, file->data + file->size);
+    scanner_init(&b->rows, p, end);
+
+    // So many rows that their starts are in reach of one base
+    int64_t rows = MAX_SPAN * 3 / 4 / ((end - p) / frame->n_atoms + 1);
+    if (rows > frame->n_atoms) rows = frame->n_atoms;
+    b->most = rows > BATCH ? BATCH : rows > 1 ? (int) rows : 1;
+
+    b->starts = malloc(((size_t) b->most * (size_t) b->stride + TOKENS_SLACK)
+                       * sizeof(*b->starts));
+    if (some) b->row = malloc((size_t) (b->stride + SCAN_SLACK) * sizeof(*b->row));
+    return b->starts && (b->row || !some);
+}
+
+/* next_batch for the second kind */
+static __attribute__((noinline)) int next_rows(batches_t* b, int rows, int* room) {
+    const char* last = NULL;
+    for (int r = 0; r < rows; r++) {
+        if (scan_row(&b->rows, b->row, b->stride) != b->total) return 0;
+        if (r == 0) b->tokens.base = b->row[0];
+        last = b->row[b->stride - 1];
+        if (last - b->tokens.base > MAX_SPAN) return 0;
+        uint16_t* starts = b->starts + r * b->stride;
+        for (int k = 0; k < b->stride; k++) starts[k] = (uint16_t) (b->row[k] - b->tokens.base);
+    }
+    *room = b->tokens.readable - last >= SHORT_ROOM;
+    return rows;
+}
+
+/*
+A frame's next rows, up to left: where their tokens start, stride for each row, and after each
+one read, where the next one does. 0 if a row has not total tokens. room says whether SHORT_ROOM bytes
+can be read from every start; rows that end the file come on their own, without it.
+*/
+static ALWAYS_INLINE int next_batch(batches_t* b, int64_t left, int* room) {
+    int rows = left < b->most ? (int) left : b->most;
+    if (unlikely(b->row != NULL)) return next_rows(b, rows, room);
+
+    tokens_t* t = &b->tokens;
+    uint16_t* starts = b->starts;
+    int total = b->total;
+    drop_used(t, starts);
+    int want = rows * total;
+    next_tokens(t, starts, want + 1);
+    if (rows == left) {
+        if (unlikely(t->have != want)) return 0;
+        // As if a newline ended the file
+        starts[want] = (uint16_t) (t->end + !is_sep(t->end[-1]) - t->base);
+    } else if (unlikely(t->have <= want)) {
+        return 0;
+    }
+
+    // The index gave the frame as many lines as rows. So if every total-th token is the first
+    // of a line, those lines are all there are, and each has total
+    int inside = 0;
+    for (int r = 0; r < rows; r++) inside |= t->base[starts[r * total] - 1] ^ '\n';
+    if (unlikely(inside)) {
+        for (int r = 0; r < rows; r++) {
+            const char* before = t->base + starts[r * total] - 1;
+            while (is_ws(*before)) before--;
+            if (*before != '\n') return 0;
+        }
+    }
+
+    const char* last_start = t->readable - SHORT_ROOM;
+    *room = t->base + starts[want - 1] <= last_start;
+    if (unlikely(!*room)) {
+        int fit = rows;
+        while (fit > 0 && t->base + starts[fit * total - 1] > last_start) fit--;
+        if (fit > 0) {
+            rows  = fit;
+            *room = 1;
+        }
+    }
+    t->used = rows * total;
+    return rows;
+}
+
+/*
+How a column's numbers are parsed: two at once, of up to so many characters, the E ones maybe
+with exponents. LOOSE columns can have several separators after them. Without the parsers
+for pairs, or near the end of the file, ANY.
+*/
+enum {UP_TO_8, UP_TO_16, UP_TO_16E, UP_TO_32, UP_TO_32E, ANY, LOOSE = 8};
+
+#if TJ_HAVE_PAIRS
+
+/* The parser for a number like this one */
+static RARE_FUNC int parser_for(const char* token, const char* next) {
+    const char* end = end_before(next);
+    token += (*token == '-');
+
+    int exponent = end - token > 4 && end[-4] == 'e';
+    int64_t length = end - token - 4 * exponent;
+    int parser = length > 16 ? UP_TO_32 : length > 8 || exponent ? UP_TO_16 : UP_TO_8;
+    return (parser + exponent) | (end != next - 1 ? LOOSE : 0);
+}
+
+/* A pair that missed, of any kinds */
+static __attribute__((noinline)) int read_missed(const char* a, const char* next_a,
+                                                 const char* b, const char* next_b,
+                                                 const char* limit, double* value_a,
+                                                 double* value_b) {
+    const char* end_a = end_before(next_a);
+    const char* end_b = end_before(next_b);
+    if (likely(wide_pair_f64(a, end_a, b, end_b, 1, value_a, value_b))) return 1;
+    if (long_pair_f64(a, end_a, b, end_b, 1, value_a, value_b)) return 1;
+    return (long_f64(a, end_a, value_a) || parse_f64_open(a, limit, value_a))
+        && (long_f64(b, end_b, value_b) || parse_f64_open(b, limit, value_b));
+}
+
+static ALWAYS_INLINE int read_pair(const char* a, const char* next_a, const char* b,
+                                   const char* next_b, int parser, double* value_a,
+                                   double* value_b) {
+    const char* end_a = parser & LOOSE ? end_before(next_a) : next_a - 1;
+    const char* end_b = parser & LOOSE ? end_before(next_b) : next_b - 1;
+    switch (parser & ~LOOSE) {
+        case UP_TO_8:         return pair_f64(a, end_a, b, end_b, value_a, value_b);
+        case UP_TO_16:          return wide_pair_f64(a, end_a, b, end_b, 0, value_a, value_b);
+        case UP_TO_16E: return wide_pair_f64(a, end_a, b, end_b, 1, value_a, value_b);
+        case UP_TO_32:          return long_pair_f64(a, end_a, b, end_b, 0, value_a, value_b);
+        default:            return long_pair_f64(a, end_a, b, end_b, 1, value_a, value_b);
+    }
+}
+
+/*
+Column values into slot k of each row. Pairs that miss are parsed after the others, so the
+loop has no branch to guess wrong; with many, *parser becomes the one that takes them.
+*/
+static ALWAYS_INLINE int read_pairs(const char* base, const uint16_t* token, int stride,
+                                    int rows, int k, const char* limit, uint8_t* parser,
+                                    double* const* row, int kind) {
+    uint8_t missed[BATCH / 2 + 1];
+    int misses = 0;
+    int r = 0;
+    for (; r + 1 < rows; r += 2) {
+        const uint16_t* a = token + r * stride;
+        const uint16_t* b = a + stride;
+        missed[misses] = (uint8_t) r;
+        misses += !read_pair(base + a[0], base + a[1], base + b[0], base + b[1], kind,
+                             &row[r][k], &row[r + 1][k]);
+    }
+    if (r < rows) {     // The last of an odd count pairs with itself
+        const char* a    = base + token[r * stride];
+        const char* next = base + token[r * stride + 1];
+        double again;
+        if (!read_pair(a, next, a, next, kind, &row[r][k], &again)
+            && !read_missed(a, next, a, next, limit, &row[r][k], &again)) return 0;
+    }
+    if (likely(misses == 0)) return 1;
+
+    int seen[ANY] = {0};
+    int loose = 0;
+    for (int m = 0; m < misses; m++) {
+        int at = missed[m];
+        const uint16_t* a = token + at * stride;
+        const uint16_t* b = a + stride;
+        if (unlikely(!read_missed(base + a[0], base + a[1], base + b[0], base + b[1], limit,
+                                  &row[at][k], &row[at + 1][k]))) return 0;
+        if (likely(misses <= MAX_MISSES)) continue;
+
+        int for_a = parser_for(base + a[0], base + a[1]);
+        int for_b = parser_for(base + b[0], base + b[1]);
+        seen[for_a & ~LOOSE]++;
+        seen[for_b & ~LOOSE]++;
+        loose |= (for_a | for_b) & LOOSE;
+    }
+    if (unlikely(misses > MAX_MISSES)) {
+        // The first that takes most of them, but never back to one that missed: a column settles
+        int next = kind & ~LOOSE;
+        if (!(loose & ~kind) && next < UP_TO_32E) next++;
+        for (; next < UP_TO_32E; next++) {
+            int taken = seen[UP_TO_8] + (next >= UP_TO_16 ? seen[UP_TO_16] : 0)
+                      + (next == UP_TO_16E ? seen[UP_TO_16E] : 0)
+                      + (next == UP_TO_32 ? seen[UP_TO_32] : 0);
+            if (taken >= 2 * misses * 7 / 8) break;
+        }
+        *parser = (uint8_t) (next | loose | (kind & LOOSE));
+    }
+    return 1;
+}
+
+#define READ_PAIRS(name, kind)                                                                  \
+    static __attribute__((noinline)) int name(const char* base, const uint16_t* token,          \
+                                              int stride, int rows, int k, const char* limit,   \
+                                              uint8_t* parser, double* const* row) {            \
+        return read_pairs(base, token, stride, rows, k, limit, parser, row, kind);              \
+    }
+
+READ_PAIRS(read_8,         UP_TO_8)
+READ_PAIRS(read_16,        UP_TO_16)
+READ_PAIRS(read_16e,       UP_TO_16E)
+READ_PAIRS(read_32,        UP_TO_32)
+READ_PAIRS(read_32e,       UP_TO_32E)
+READ_PAIRS(read_8_loose,   UP_TO_8 | LOOSE)
+READ_PAIRS(read_16_loose,  UP_TO_16 | LOOSE)
+READ_PAIRS(read_16e_loose, UP_TO_16E | LOOSE)
+READ_PAIRS(read_32_loose,  UP_TO_32 | LOOSE)
+READ_PAIRS(read_32e_loose, UP_TO_32E | LOOSE)
+
+typedef int (*read_pairs_t)(const char* base, const uint16_t* token, int stride, int rows, int k,
+                            const char* limit, uint8_t* parser, double* const* row);
+
+static const read_pairs_t pair_readers[] = {
+    [UP_TO_8]           = read_8,
+    [UP_TO_16]          = read_16,
+    [UP_TO_16E]         = read_16e,
+    [UP_TO_32]          = read_32,
+    [UP_TO_32E]         = read_32e,
+    [UP_TO_8 | LOOSE]   = read_8_loose,
+    [UP_TO_16 | LOOSE]  = read_16_loose,
+    [UP_TO_16E | LOOSE] = read_16e_loose,
+    [UP_TO_32 | LOOSE]  = read_32_loose,
+    [UP_TO_32E | LOOSE] = read_32e_loose,
+};
+
+#endif
+
+/*
+The numbers at base + token[0], token[stride] and so on into slot k of each of the rows; 0 if
+one does not parse. After each start comes the next token's. *parser starts as UP_TO_8 and is
+kept up to date.
+*/
+static ALWAYS_INLINE int read_column(const char* base, const uint16_t* token, int stride,
+                                     int rows, int k, const char* limit, uint8_t* parser,
+                                     double* const* row) {
+#if TJ_HAVE_PAIRS
+    if (likely(*parser != ANY)) {
+        return pair_readers[*parser](base, token, stride, rows, k, limit, parser, row);
+    }
+#endif
+    (void) parser;
+    for (int r = 0; r < rows; r++) {
+        if (unlikely(!parse_f64_open(base + token[r * stride], limit, &row[r][k]))) return 0;
+    }
+    return 1;
+}
+
+/* The integers there, as in read_column; 0 if one does not parse */
+static ALWAYS_INLINE int read_integers(const char* base, const uint16_t* token, int stride,
+                                       int rows, int room, const char* limit, int64_t* value) {
+    int r = 0;
+#if TJ_HAVE_PAIRS
+    for (; room && r + 3 < rows; r += 4) {
+        const uint16_t* first = token + r * stride;
+        if (likely(four_ids(base, first, stride, value + r))) continue;
+        for (int k = 0; k < 4; k++) {
+            if (unlikely(!parse_i64_open(base + first[k * stride], limit, &value[r + k]))) {
+                return 0;
+            }
+        }
+    }
+#endif
+    (void) room;
+    for (; r < rows; r++) {
+        if (unlikely(!parse_i64_open(base + token[r * stride], limit, &value[r]))) return 0;
+    }
+    return 1;
+}
+
+/*
+A frame's rows, BATCH at a time: where their tokens start, then their ids, then a column at
+a time. Anything wrong gives GIVE_UP, and the caller reads the frame again with read_rows,
+which finds the error. actions are without the id; id_col is -1 when ids are not needed.
+
+With ids, they go there. Without, a row goes to id - 1, guessing ids 1..N, and other ids
+give GIVE_UP too.
+*/
+static int read_batches(const tj_file* file, const tj_frame_t* frame, const action_t* actions,
+                        int n_actions, int total, int id_col, int32_t n_cols, int as_int,
+                        const convert_t* convert, void* out, int64_t* ids) {
+    int64_t n = frame->n_atoms;
+    if (n < 1) return TJ_OK;
+    int direct = id_col >= 0 && !ids;
+    int need = actions[n_actions - 1].col + 1;
+    if (id_col >= need) need = id_col + 1;
+
+    batches_t batches;
+    int ready = batches_init(&batches, file, frame, total, need);
+    char* placed = direct ? calloc((size_t) n, 1) : NULL;
+    uint8_t* parsers = malloc((size_t) n_actions);
+    int err = GIVE_UP;
+    if (!ready || !parsers || (direct && !placed)) goto done;
+    memset(parsers, UP_TO_8, (size_t) n_actions);
+
+    const char* limit = file->data + file->size;    // Numbers may read ahead up to here
+    const uint16_t* starts = batches.starts;
+    int stride = batches.stride;
+
+    for (int64_t first = 0, rows; first < n; first += rows) {
+        int room;
+        rows = next_batch(&batches, n - first, &room);
+        if (unlikely(!rows)) goto done;
+        const char* base = batches.tokens.base;
+
+        int64_t at[BATCH];
+        if (id_col >= 0) {
+            int64_t* id = ids ? ids + first : at;
+            if (unlikely(!read_integers(base, starts + id_col, stride, (int) rows, room, limit,
+                                        id))) goto done;
+        }
+        double  parsed[BATCH][6];
+        double* row[BATCH];
+        if (direct) {
+            uint64_t outside = 0;
+            for (int r = 0; r < rows; r++) {
+                uint64_t to = (uint64_t) at[r] - 1;     // Ids under 1 wrap to over n
+                outside |= to >= (uint64_t) n;
+                to = to < (uint64_t) n ? to : 0;
+                placed[to] = 1;
+                row[r] = (double*) out + (int64_t) to * n_cols;
+            }
+            if (unlikely(outside)) goto done;
+        } else {
+            for (int r = 0; r < rows; r++) row[r] = (double*) out + (first + r) * n_cols;
+        }
+        if (as_int || convert) {
+            for (int r = 0; r < rows; r++) {
+                at[r]  = direct ? at[r] - 1 : first + r;
+                row[r] = parsed[r];
+            }
+        }
+
+        if (as_int) {
+            int64_t value[BATCH];
+            for (int a = 0; a < n_actions; a++) {
+                if (unlikely(!read_integers(base, starts + actions[a].col, stride, (int) rows,
+                                            room, limit, value))) goto done;
+                int64_t* to = (int64_t*) out + actions[a].slot;
+                for (int r = 0; r < rows; r++) to[at[r] * n_cols] = value[r];
+            }
+            continue;
+        }
+
+        uint8_t any = ANY;
+        for (int a = 0; a < n_actions; a++) {
+            if (!read_column(base, starts + actions[a].col, stride, (int) rows, actions[a].slot,
+                             limit, room ? &parsers[a] : &any, row)) goto done;
+        }
+        if (convert) {
+            for (int r = 0; r < rows; r++) {
+                real_position(parsed[r], convert, (double*) out + at[r] * 3);
+            }
+        }
+    }
+    // n ids of 1..n took all n places unless one was repeated
+    if (!direct || !memchr(placed, 0, (size_t) n)) err = TJ_OK;
+
+done:
+    free(parsers);
+    free(placed);
+    batches_free(&batches);
+    return err;
+}
+
+/*
+A row at a time: the reference for read_batches, and what finds the error in a bad frame.
 Every action of a row runs in file order and each failure overwrites err, so a row with
 several faults gives the same error however it is read.
-
-With direct, row goes to id - 1, guessing ids 1..N; anything else gives GIVE_UP and the
-caller reads the frame again the usual way.
 */
 static int read_rows(const tj_file* file, const tj_frame_t* frame, const action_t* actions,
-                     int n_actions, int total, int id_col, int32_t n_cols, int as_int,
-                     const convert_t* convert, int direct, void* out, int64_t* ids,
-                     int64_t* error_line) {
-    int64_t n = frame->n_atoms;
+                     int n_actions, int total, int32_t n_cols, int as_int,
+                     const convert_t* convert, void* out, int64_t* ids, int64_t* error_line) {
     const char** starts = malloc((size_t) (total + SCAN_SLACK) * sizeof(*starts));
-    uint64_t* placed = direct ? calloc((size_t) (n / 64 + 1), sizeof(uint64_t)) : NULL;
-    if (!starts || (direct && !placed)) {
-        free(starts);
-        free(placed);
-        return TJ_ENOMEM;
-    }
+    if (!starts) return TJ_ENOMEM;
 
     scanner_t sc;
     scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
-    const char* limit = file->data + frame->end;   // Numbers may read ahead up to here
+    const char* limit = file->data + frame->end;
 
     // Tokens past the last one read are only counted
-    int need = direct ? id_col + 1 : 0;
-    if (n_actions > 0 && actions[n_actions - 1].col >= need) need = actions[n_actions - 1].col + 1;
+    int need = n_actions > 0 ? actions[n_actions - 1].col + 1 : 0;
 
     int err = TJ_OK;
-    for (int64_t r = 0; r < n && !err; r++) {
+    for (int64_t r = 0; r < frame->n_atoms && !err; r++) {
         int count = scan_row(&sc, starts, need);
-        int64_t at = r;
-
-        if (direct) {
-            int64_t id;
-            if (count != total || !parse_i64_open(starts[id_col], limit, &id)
-                || id < 1 || id > n) {
-                err = GIVE_UP;
-                break;
-            }
-            at = id - 1;
-            uint64_t bit = 1ULL << (at & 63);
-            if (placed[at >> 6] & bit) {
-                err = GIVE_UP;
-                break;
-            }
-            placed[at >> 6] |= bit;
-        }
 
         double parsed[6];
-        double*  row     = convert ? parsed : (double*) out + at * n_cols;
-        int64_t* int_row = (int64_t*) out + at * n_cols;
+        double*  row     = convert ? parsed : (double*) out + r * n_cols;
+        int64_t* int_row = (int64_t*) out + r * n_cols;
         int seen = count < total ? count : total;
 
         for (int a = 0; a < n_actions && actions[a].col < seen; a++) {
@@ -880,24 +1249,22 @@ static int read_rows(const tj_file* file, const tj_frame_t* frame, const action_
             }
         }
         if (count != total) err = TJ_EROW;
-        if (!err && convert) real_position(parsed, convert, (double*) out + at * 3);
-
-        if (err && direct) err = GIVE_UP;
-        else if (err)      *error_line = frame->atoms_line + r;
+        if (!err && convert) real_position(parsed, convert, (double*) out + r * 3);
+        if (err) *error_line = frame->atoms_line + r;
     }
 
-    free(placed);
     free(starts);
     return err;
 }
 
 /*
 Columns cols of frame i, sorted by id when asked and possible. error_line is a parameter,
-not a field, so threads can share a file. Sorted reads first try placing rows by id.
+not a field, so threads can share a file. Sorted reads first try placing rows by id, and
+read_rows runs only when the batches give up.
 */
-static int read_frame(const tj_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
-                      int sort, void* out, int64_t capacity_rows, int64_t* error_line,
-                      int as_int, convert_t* convert) {
+static int read_mapped(const tj_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
+                       int sort, void* out, int64_t capacity_rows, int64_t* error_line,
+                       int as_int, convert_t* box) {
     *error_line = 0;
     if (i < 0 || i >= file->n_frames) return TJ_ERANGE;
 
@@ -913,7 +1280,8 @@ static int read_frame(const tj_file* file, int64_t i, const int32_t* cols, int32
     int32_t* wanted = map_columns(cols, n_cols, total, &err);
     if (!wanted) return err;
 
-    if (convert) frame_box(frame, convert);
+    if (box) frame_box(frame, box);
+    const convert_t* convert = if_needed(box);
     int32_t out_cols = convert ? 3 : n_cols;
 
     int by_id = sort && id_col >= 0;
@@ -923,13 +1291,11 @@ static int read_frame(const tj_file* file, int64_t i, const int32_t* cols, int32
         return TJ_ENOMEM;
     }
 
-    map_range(file, frame->atoms_offset, frame->end);
-
+    int n_actions = plan_columns(wanted, total, id_col, 0, actions);
     err = GIVE_UP;
-    if (by_id && n_cols > 0 && n > 1) {
-        int n_actions = plan_columns(wanted, total, id_col, 0, actions);
-        err = read_rows(file, frame, actions, n_actions, total, id_col, n_cols, as_int, convert,
-                        1, out, NULL, error_line);
+    if (by_id && n_actions > 0 && n > 1) {
+        err = read_batches(file, frame, actions, n_actions, total, id_col, n_cols, as_int,
+                           convert, out, NULL);
     }
 
     if (err == GIVE_UP) {
@@ -939,17 +1305,34 @@ static int read_frame(const tj_file* file, int64_t i, const int32_t* cols, int32
         if (by_id && !ids) {
             err = TJ_ENOMEM;
         } else {
-            int n_actions = plan_columns(wanted, total, id_col, by_id, actions);
-            err = read_rows(file, frame, actions, n_actions, total, id_col, n_cols, as_int,
-                            convert, 0, out, ids, error_line);
+            if (n_actions > 0) {
+                err = read_batches(file, frame, actions, n_actions, total, by_id ? id_col : -1,
+                                   n_cols, as_int, convert, out, ids);
+            }
+            if (err == GIVE_UP) {
+                n_actions = plan_columns(wanted, total, id_col, by_id, actions);
+                err = read_rows(file, frame, actions, n_actions, total, n_cols, as_int, convert,
+                                out, ids, error_line);
+            }
             if (!err && ids) err = sort_rows(out, n, out_cols, ids);
         }
         free(ids);
     }
-    release_range(file, frame->offset, frame->end);
 
     free(actions);
     free(wanted);
+    return err;
+}
+
+/* read_mapped with the frame's pages mapped before and released after */
+static int read_frame(const tj_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
+                      int sort, void* out, int64_t capacity_rows, int64_t* error_line,
+                      int as_int, convert_t* convert) {
+    int inside = i >= 0 && i < file->n_frames;
+    if (inside) map_range(file, file->frames[i].atoms_offset, file->frames[i].end);
+    int err = read_mapped(file, i, cols, n_cols, sort, out, capacity_rows, error_line, as_int,
+                          convert);
+    if (inside) release_range(file, file->frames[i].offset, file->frames[i].end);
     return err;
 }
 
@@ -1049,10 +1432,119 @@ static int parse_row(const char** starts, int count, const int32_t* wanted, int 
     return count == total;
 }
 
-/* tj_read for only the atoms with these ascending ids; other rows are checked only for their id */
-static int read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
-                    const int64_t* ids, int64_t n_ids, double* out, int64_t* error_line,
-                    convert_t* convert) {
+/* 64 ids in a row: which are asked for, which were found, and how many are asked for before */
+typedef struct {
+    uint64_t asked;
+    uint64_t found;
+    int64_t  before;
+} id_block_t;
+
+/*
+read_ids, BATCH rows at a time. An id's bit says whether it is asked for, with no search and no
+branch to guess wrong; then the rows picked are parsed together. GIVE_UP for anything wrong,
+and for ids too far apart to have a bit each.
+*/
+static int pick_batches(const tj_file* file, const tj_frame_t* frame, const action_t* actions,
+                        int n_actions, int total, int id_col, int32_t n_cols, const int64_t* ids,
+                        int64_t n_ids, const convert_t* convert, double* out) {
+    int64_t n = frame->n_atoms;
+    if (n_ids < 1 || n_ids > n || n_actions < 1) return GIVE_UP;
+    uint64_t low  = (uint64_t) ids[0];
+    uint64_t span = (uint64_t) ids[n_ids - 1] - low;    // Of the last id
+    if (span / 16 > (uint64_t) n) return GIVE_UP;
+
+    int need = actions[n_actions - 1].col + 1;
+    if (id_col >= need) need = id_col + 1;
+
+    batches_t batches;
+    int ready = batches_init(&batches, file, frame, total, need);
+    id_block_t*  blocks  = calloc((size_t) (span / 64 + 1), sizeof(*blocks));
+    uint8_t*     parsers = malloc((size_t) n_actions);
+    uint16_t   (*picked)[2 * BATCH] = malloc((size_t) n_actions * sizeof(*picked));
+    int err = GIVE_UP;
+    if (!ready || !blocks || !parsers || !picked) goto done;
+    memset(parsers, UP_TO_8, (size_t) n_actions);
+
+    for (int64_t s = 0; s < n_ids; s++) {
+        uint64_t bit = (uint64_t) ids[s] - low;
+        id_block_t* block = &blocks[bit / 64];
+        if (!block->asked) block->before = s;
+        block->asked |= 1ULL << (bit % 64);
+    }
+
+    const char* limit = file->data + file->size;
+    const uint16_t* starts = batches.starts;
+    int stride = batches.stride;
+    int64_t n_found = 0;
+
+    for (int64_t first = 0, rows; first < n; first += rows) {
+        int room;
+        rows = next_batch(&batches, n - first, &room);
+        if (unlikely(!rows)) goto done;
+        const char* base = batches.tokens.base;
+
+        int64_t id[BATCH];
+        if (unlikely(!read_integers(base, starts + id_col, stride, (int) rows, room, limit,
+                                    id))) goto done;
+
+        uint8_t hits[BATCH];
+        int n_hits = 0;
+        for (int r = 0; r < rows; r++) {
+            uint64_t bit = (uint64_t) id[r] - low;
+            int inside = bit <= span;
+            hits[n_hits] = (uint8_t) r;
+            n_hits += inside & (int) (blocks[inside ? bit / 64 : 0].asked >> (bit % 64));
+        }
+
+        double  parsed[BATCH][6];
+        double* row[BATCH];
+        int64_t at[BATCH];
+        uint64_t repeated = 0;
+        for (int h = 0; h < n_hits; h++) {
+            uint64_t bit = (uint64_t) id[hits[h]] - low;
+            uint64_t one = 1ULL << (bit % 64);
+            id_block_t* block = &blocks[bit / 64];
+            repeated |= block->found & one;
+            block->found |= one;
+
+            at[h]  = block->before + __builtin_popcountll(block->asked & (one - 1));
+            row[h] = convert ? parsed[h] : out + at[h] * n_cols;
+            for (int a = 0; a < n_actions; a++) {
+                const uint16_t* from = starts + hits[h] * stride + actions[a].col;
+                picked[a][2 * h]     = from[0];
+                picked[a][2 * h + 1] = from[1];
+            }
+        }
+        if (unlikely(repeated)) goto done;
+        n_found += n_hits;
+        if (n_hits == 0) continue;
+
+        uint8_t any = ANY;
+        for (int a = 0; a < n_actions; a++) {
+            if (!read_column(base, picked[a], 2, n_hits, actions[a].slot, limit,
+                             room ? &parsers[a] : &any, row)) goto done;
+        }
+        if (convert) {
+            for (int h = 0; h < n_hits; h++) real_position(parsed[h], convert, out + at[h] * 3);
+        }
+    }
+    if (n_found == n_ids) err = TJ_OK;
+
+done:
+    free(parsers);
+    free(blocks);
+    free(picked);
+    batches_free(&batches);
+    return err;
+}
+
+/*
+tj_read for only the atoms with these ascending ids; other rows are checked only for their id.
+The loop here is the reference for pick_batches, and what finds the error in a bad frame.
+*/
+static int pick_mapped(const tj_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
+                       const int64_t* ids, int64_t n_ids, double* out, int64_t* error_line,
+                       convert_t* box) {
     *error_line = 0;
     if (i < 0 || i >= file->n_frames) return TJ_ERANGE;
     if (n_ids < 0) return TJ_ECAPACITY;
@@ -1064,7 +1556,8 @@ static int read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t
     int id_col;
     int total = count_columns(frame, file->data, &id_col);
     if (id_col < 0) return n_ids ? TJ_EMISSING : TJ_OK;
-    if (convert) frame_box(frame, convert);
+    if (box) frame_box(frame, box);
+    const convert_t* convert = if_needed(box);
 
     int err = TJ_OK;
     int32_t* wanted = map_columns(cols, n_cols, total, &err);
@@ -1072,14 +1565,22 @@ static int read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t
 
     char* found = calloc((size_t) (n_ids > 0 ? n_ids : 1), 1);
     const char** starts = malloc((size_t) (total + SCAN_SLACK) * sizeof(*starts));
-    if (!found || !starts) {
+    action_t* actions = calloc((size_t) (n_cols + 1), sizeof(*actions));
+    if (!found || !starts || !actions) {
+        free(actions);
         free(found);
         free(starts);
         free(wanted);
         return TJ_ENOMEM;
     }
 
-    map_range(file, frame->atoms_offset, frame->end);
+    int n_actions = plan_columns(wanted, total, id_col, 0, actions);
+    err = pick_batches(file, frame, actions, n_actions, total, id_col, n_cols, ids, n_ids,
+                       convert, out);
+    free(actions);
+    if (err != GIVE_UP) goto done;
+    err = TJ_OK;
+
     scanner_t sc;
     scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
     const char* limit = file->data + frame->end;
@@ -1113,17 +1614,36 @@ static int read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t
         if (err) *error_line = frame->atoms_line + r;
     }
     if (!err && n_found != n_ids) err = TJ_EMISSING;
-    release_range(file, frame->offset, frame->end);
 
+done:
     free(starts);
     free(found);
     free(wanted);
     return err;
 }
 
+/* pick_mapped with the frame's pages mapped before and released after */
+static int read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
+                    const int64_t* ids, int64_t n_ids, double* out, int64_t* error_line,
+                    convert_t* convert) {
+    int inside = i >= 0 && i < file->n_frames;
+    if (inside) map_range(file, file->frames[i].atoms_offset, file->frames[i].end);
+    int err = pick_mapped(file, i, cols, n_cols, ids, n_ids, out, error_line, convert);
+    if (inside) release_range(file, file->frames[i].offset, file->frames[i].end);
+    return err;
+}
+
 int tj_read_ids(const tj_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
                 const int64_t* ids, int64_t n_ids, double* out, int64_t* error_line) {
     return read_ids(file, i, cols, n_cols, ids, n_ids, out, error_line, NULL);
+}
+
+static convert_t position_flags(int flags, int32_t n_cols) {
+    return (convert_t) {
+        .scaled = (flags & TJ_SCALED) != 0,
+        .images = n_cols == 6,
+        .shift  = (flags & TJ_SHIFT) != 0,
+    };
 }
 
 /*
@@ -1136,14 +1656,61 @@ int tj_read_positions(const tj_file* file, int64_t i, const int32_t* cols, int32
     *error_line = 0;
     if (n_cols != 3 && n_cols != 6) return TJ_ECOLUMN;
 
-    convert_t convert = {
-        .scaled = (flags & TJ_SCALED) != 0,
-        .images = n_cols == 6,
-        .shift  = (flags & TJ_SHIFT) != 0,
-    };
+    convert_t convert = position_flags(flags, n_cols);
     if (ids) {
         if (capacity_rows < n_ids) return TJ_ECAPACITY;
         return read_ids(file, i, cols, n_cols, ids, n_ids, out, error_line, &convert);
     }
     return read_frame(file, i, cols, n_cols, 1, out, capacity_rows, error_line, 0, &convert);
+}
+
+/*
+Frames first, first + step and so on, count of them, one after another into out: a call per
+frame costs more than reading a small one. flags are -1 for the columns as they are, like
+tj_read, or tj_read_positions'. Each frame has rows rows: all its atoms, or n_ids of them.
+
+Returns how many were read. It stops early at a frame that fails, or whose atom count or
+columns are not the first's, which the calls for one frame then read or find the error in.
+*/
+int64_t tj_read_run(const tj_file* file, int64_t first, int64_t step, int64_t count,
+                    const int32_t* cols, int32_t n_cols, int flags, const int64_t* ids,
+                    int64_t rows, double* out) {
+    int real = flags >= 0;
+    if (count < 1 || n_cols < 1 || (real && n_cols != 3 && n_cols != 6)) return 0;
+    if (first < 0 || first >= file->n_frames) return 0;
+
+    const tj_frame_t* start = &file->frames[first];
+    int64_t size = rows * (real ? 3 : n_cols);
+    int64_t from = first, to = first;   // Frames whose pages are mapped
+    int64_t k = 0;
+    for (; k < count; k++) {
+        int64_t i = first + k * step;
+        if (i < 0 || i >= file->n_frames) break;
+        const tj_frame_t* frame = &file->frames[i];
+        if (!ids && frame->n_atoms != rows) break;
+        if (frame->cols_len != start->cols_len
+            || memcmp(file->data + frame->cols_offset, file->data + start->cols_offset,
+                      (size_t) start->cols_len) != 0) break;
+
+        // Frames that follow each other are mapped together, a few MB at a time
+        if (step != 1 || i == to) {
+            if (to > from) release_range(file, file->frames[from].offset, file->frames[to - 1].end);
+            from = i;
+            to   = i + 1;
+            while (step == 1 && to < first + count && to < file->n_frames
+                   && file->frames[to].end - frame->offset <= RUN_BYTES) to++;
+            map_range(file, frame->atoms_offset, file->frames[to - 1].end);
+        }
+
+        int64_t line;
+        double* dest = out + k * size;
+        convert_t convert = position_flags(real ? flags : 0, n_cols);
+        int err = ids ? pick_mapped(file, i, cols, n_cols, ids, rows, dest, &line,
+                                    real ? &convert : NULL)
+                      : read_mapped(file, i, cols, n_cols, 1, dest, rows, &line, 0,
+                                    real ? &convert : NULL);
+        if (err) break;
+    }
+    if (to > from) release_range(file, file->frames[from].offset, file->frames[to - 1].end);
+    return k;
 }

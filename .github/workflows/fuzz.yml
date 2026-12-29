@@ -20,4 +20,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: ${{ matrix.cc }} --version
-      - run: make fuzz CC=${{ matrix.cc }}
+      - run: scripts/check.sh -f -c ${{ matrix.cc }}

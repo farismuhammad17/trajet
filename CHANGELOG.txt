@@ -1,21 +1,23 @@
-v1.3.0
+v1.4.0
 
-Compressed dumps
-- gzip (.gz) and zstd (.zst) dumps are read as they are, found by their first bytes: trajet.Universe("run.lammpstrj.gz"), in lists, patterns and processor files too
-- Python only decompresses, chunk_size bytes at a time (64 KiB, or Universe(..., chunk_size=...)), into one buffer the C core indexes and parses in place, so values are the same as from the plain file; a frame cut off at the end of a chunk is carried into the next
-- Read front to back: iterating or one timeseries decompresses the file once, the next buffers ahead on a thread of their own; going back to an earlier frame starts over, and len(u.trajectory) before the end was reached reads on to it. Memory stays at a few buffers
-- A stream cut off mid-way, as a run still writing it leaves it, is read up to its last whole frame; corrupt data is an error
-- zstd uses Python 3.14's compression.zstd, else the zstandard package: pip install "trajet[zstd]"
-- Tests read every test dump, broken ones included, as gzip and zstd at chunk sizes down to one byte, and compare everything with the plain file
+Every column on every core
+- timeseries(columns=...) reads any numeric columns over all frames at once, in parallel, as it does positions: "velocities", "forces", a name such as "c_pe", or a list of them; the array is (frames, atoms, columns)
+- It works with everything timeseries takes (an atomgroup, start, stop, step, order, out, threads) and on every dump trajet reads: compressed, per-processor, lists and patterns
+- Values are the dump's own, neither scaled nor shifted. Without columns, timeseries gives positions as before
 
 Speed
-- A dump's first frame, and its atom ids, types and elements, are read when first asked for, not on opening, so a bad row in it is an error then; and text columns decode faster; compressed dumps still read all of them on opening, and a data file or second dump is still checked against the trajectory's ids then
-- Rows are scanned only up to the last column read, the rest just counted, and ordinary numbers (-0.839798, 1.5e-05) take a short path; anything else goes to the parser there was, with the same bits either way
+- Reading every position takes about 70% fewer CPU cycles than in v1.3.0 on LAMMPS's default output, and 55% to 75% fewer on other dumps. The steps:
+- Token starts are listed eight at a time from a table, with no branches
+- A token ends just before the next one starts, so numbers no longer look for their ends. They are converted two at a time with SIMD, up to 32 characters and with exponents
+- Ids and other integers are converted four at a time
+- timeseries reads small frames many to a call. Threads used to wait for each other between frames: with 100 atoms a frame it was slower on 8 threads than on one, and is now about 200 times as fast
+- A loop over small frames looks up each frame's header once, and takes about a third less time
+- Looping over frames parses only what is used: ts.positions, ts.velocities and ts.forces are read when first asked for, and from then on at every frame. Alone, each goes straight into its array, with no copy. A loop over positions takes half the cycles on a dump with velocities
+- A number's digits are converted once: the point is slid out of them, where the digits before and after it were converted apart and joined
+- Rows are read 64 at a time, a column at a time. A frame with anything wrong in it is read again a row at a time, so errors name the same row and column
+- Reading only some atoms looks each id up in a table of bits, where it was searched for, and parses the rows it picks in batches: a fifth of the cycles for half the atoms or one in ten, and about a third for one in a hundred
+- Finding the frames of a large dump hands its pages back 4 MB at a time, not 1 MB: on many threads that could hold the threads up, for a second or more on some runs
 
-Benchmark
-- Peak memory on Linux is the reading process's own (VmHWM): ru_maxrss could start at the benchmark's own peak, which hid the real figure of every library below it
-- "trajet, 1 thread" builds its index on one thread too
-
-C API
-- tj_open_memory(data, size, more, &err) indexes a buffer in place; tj_indexed_end(file, &lines) says where its last whole frame ends
-- Page hints (prefetching, dropping pages) are only given for mapped files, never for a caller's memory
+Errors
+- In a loop over frames, a bad row or number is an error when a group that needs it is read, not on reaching the frame
+- Reading one text column as numbers says that it holds text, as it did for several

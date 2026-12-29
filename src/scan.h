@@ -28,7 +28,12 @@ Both give only where tokens start; the parsers find where they end.
 #elif TJ_HAVE_SIMD && defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
     #include <arm_neon.h>
 #endif
+static int simd_enabled = TJ_HAVE_SIMD;
+
 #define SCAN_SLACK      8   // Slots past cap the SIMD scanner may write
+
+// gcc leaves the scanner out of the row loops otherwise, which costs about 5% of a read
+#define SCAN_INLINE     inline __attribute__((always_inline))
 
 static inline const char* line_end(const char* p, const char* end) {
     const char* newline = memchr(p, '\n', (size_t) (end - p));
@@ -158,7 +163,7 @@ static inline void classify(const char* p, uint64_t* sep, uint64_t* newline) {
 #endif
 
 /* Next block's bits; the last block is copied and padded with newlines */
-static int next_block(scanner_t* sc) {
+static SCAN_INLINE int next_block(scanner_t* sc) {
     if (sc->padded) return 0;
 
     uint64_t sep, newline;
@@ -204,8 +209,26 @@ static inline int take_starts(const char* block, uint64_t bits, const char** sta
     return count + n;
 }
 
+/* Separator bits of the 64 bytes at p */
+static inline uint64_t separators(const char* p) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    // One lookup for the three below 16, any other byte leaving the compare with a space
+    const uint8x16_t set = {0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 255, 0, 0};
+    v16s_t is_sep[4];
+    for (int k = 0; k < BLOCK / 16; k++) {
+        uint8x16_t x = vld1q_u8((const uint8_t*) p + 16 * k);
+        is_sep[k] = (v16s_t) vqtbx1q_u8(vceqq_u8(x, vdupq_n_u8(' ')), set, x);
+    }
+    return mask64(is_sep);
+#else
+    uint64_t sep, newline;
+    classify(p, &sep, &newline);
+    return sep;
+#endif
+}
+
 /* A row's starts go out a block at a time: those before its newline, or the whole block */
-static int scan_row_simd(scanner_t* sc, const char** starts, int cap) {
+static SCAN_INLINE int scan_row_simd(scanner_t* sc, const char** starts, int cap) {
     int count = 0;
 
     while (1) {
@@ -224,6 +247,147 @@ static int scan_row_simd(scanner_t* sc, const char** starts, int cap) {
         count = take_starts(block, bits, starts, count, cap);
         if (!next_block(sc)) return count;
     }
+}
+
+/*
+Lists every token's start, whatever its row, for batches of rows: as offsets from base, two
+bytes each, so eight are written at once.
+*/
+typedef struct {
+    const char* p;          // Next block
+    const char* end;
+    const char* readable;   // At least end: how far bytes may be read
+    const char* base;
+    int         simd;
+    int         after_sep;
+    int         have;       // Starts listed
+    int         used;       // Of those, done with
+} tokens_t;
+
+#define TOKENS_SLACK    80      // Slots past those asked for that next_tokens may write
+#define MAX_SPAN        65000   // Bytes from base that offsets reach, less a block
+
+// The places of a byte's set bits, in order, a byte each
+static uint64_t bit_places[256];
+
+__attribute__((constructor)) static void init_bit_places(void) {
+    for (int byte = 0; byte < 256; byte++) {
+        int n = 0;
+        for (int bit = 0; bit < 8; bit++) {
+            if (byte >> bit & 1) bit_places[byte] |= (uint64_t) bit << (8 * n++);
+        }
+    }
+}
+
+static void tokens_init(tokens_t* t, const char* p, const char* end, const char* readable) {
+    *t = (tokens_t) {.p = p, .end = end, .readable = readable, .base = p, .simd = simd_enabled,
+                     .after_sep = 1};
+}
+
+/* The separator bits of the block at p, those past the end set */
+static SCAN_INLINE uint64_t token_block(const char* p, const char* end, const char* readable,
+                                        int simd) {
+    char tail[BLOCK];
+    const char* from = p;
+    if (__builtin_expect(readable - p < BLOCK, 0)) {
+        memset(tail, '\n', sizeof(tail));
+        memcpy(tail, p, (size_t) (end - p));
+        from = tail;
+    }
+
+    uint64_t sep;
+#if TJ_HAVE_SIMD
+    if (simd) {
+        sep = separators(from);
+    } else
+#endif
+    {
+        (void) simd;
+        uint64_t newline;
+        classify_scalar(from, &sep, &newline);
+    }
+    if (end - p < BLOCK) sep |= ~0ULL << (end - p);
+    return sep;
+}
+
+/* Writes the places of the set bits, plus from, and returns how many; up to 8 more slots */
+static SCAN_INLINE int list_bits(uint64_t bits, unsigned from, uint16_t* out) {
+#if TJ_HAVE_SIMD && (defined(__SSE2__) || (defined(__ARM_NEON) && defined(__aarch64__)))
+    // How many are in each byte, then in those up to it
+#if defined(__SSE2__)
+    uint64_t counts = bits - ((bits >> 1) & 0x5555555555555555ULL);
+    counts = (counts & 0x3333333333333333ULL) + ((counts >> 2) & 0x3333333333333333ULL);
+    counts = (counts + (counts >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    __m128i offset = _mm_set1_epi16((short) from);
+#else
+    uint64_t counts = vget_lane_u64(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(bits))), 0);
+    uint16x8_t offset = vdupq_n_u16((uint16_t) from);
+#endif
+    counts *= 0x0101010101010101ULL;
+
+    uint64_t before = counts << 9;      // Two bytes for each
+    for (int k = 0; k < 8; k++) {
+        const uint64_t* places = &bit_places[(bits >> (8 * k)) & 0xFF];
+        uint16_t* to = (uint16_t*) ((char*) out + ((before >> (8 * k)) & 0xFF));
+#if defined(__SSE2__)
+        __m128i wide = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*) places),
+                                         _mm_setzero_si128());
+        _mm_storeu_si128((__m128i*) to, _mm_add_epi16(offset, wide));
+        offset = _mm_add_epi16(offset, _mm_set1_epi16(8));
+#else
+        vst1q_u16(to, vaddw_u8(offset, vcreate_u8(*places)));
+        offset = vaddq_u16(offset, vdupq_n_u16(8));
+#endif
+    }
+    return (int) (counts >> 56);
+#else
+    int n = 0;
+    for (; bits; bits &= bits - 1) out[n++] = (uint16_t) (from + __builtin_ctzll(bits));
+    return n;
+#endif
+}
+
+/* Lists starts until there are at least want, or no more, or none in reach of base */
+static SCAN_INLINE void next_tokens(tokens_t* t, uint16_t* starts, int want) {
+    // Copies: a block that had to wait for the last one's stores would take twice as long
+    const char* p = t->p;
+    const char* base = t->base;
+    const char* stop = t->end - base < MAX_SPAN ? t->end : base + MAX_SPAN;
+    uint64_t after_sep = (uint64_t) t->after_sep;
+    int have = t->have;
+
+    // Whole blocks, then those at the end or without SIMD
+#if TJ_HAVE_SIMD
+    const char* whole = t->end - BLOCK < stop ? t->end - BLOCK : stop - 1;
+    while (t->simd && have < want && p <= whole) {
+        uint64_t sep = separators(p);
+        have     += list_bits(~sep & ((sep << 1) | after_sep), (unsigned) (p - base),
+                              starts + have);
+        after_sep = sep >> 63;
+        p        += BLOCK;
+    }
+#endif
+    while (have < want && p < stop) {
+        uint64_t sep = token_block(p, t->end, t->readable, t->simd);
+        have     += list_bits(~sep & ((sep << 1) | after_sep), (unsigned) (p - base),
+                              starts + have);
+        after_sep = sep >> 63;
+        p        += BLOCK;
+    }
+
+    t->p         = p;
+    t->after_sep = (int) after_sep;
+    t->have      = have;
+}
+
+/* Moves base up to the first start not used, and the starts from there to the front */
+static SCAN_INLINE void drop_used(tokens_t* t, uint16_t* starts) {
+    const char* base = t->used < t->have ? t->base + starts[t->used] : t->p;
+    uint16_t by = (uint16_t) (base - t->base);
+    t->have -= t->used;
+    for (int k = 0; k < t->have; k++) starts[k] = (uint16_t) (starts[t->used + k] - by);
+    t->used = 0;
+    t->base = base;
 }
 
 /* Skips n lines; found says how many there were */
@@ -331,8 +495,6 @@ static const char* skip_lines_simd(const char* p, const char* end, int64_t n, in
 }
 
 #endif
-
-static int simd_enabled = TJ_HAVE_SIMD;
 
 static void scanner_init(scanner_t* sc, const char* p, const char* end) {
     memset(sc, 0, sizeof(*sc));

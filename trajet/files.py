@@ -94,6 +94,7 @@ class DumpFiles:
         self._cache_index = cache_index
         self._chunk_size = chunk_size
         self._recent = collections.deque(maxlen=KEEP)
+        self._last_columns = self._last_info = (None, None)     # (frame, what it has)
 
         items = list(spec) if isinstance(spec, (list, tuple)) else [spec]
         if not items:
@@ -121,6 +122,9 @@ class DumpFiles:
                 stream.close()
         self._handles = []
         self._streams = []
+
+    def __del__(self):
+        self.close()
 
     @property
     def counted(self) -> bool:
@@ -178,15 +182,24 @@ class DumpFiles:
         return f" ({name}frame {index}{at})"
 
     def columns(self, index: int) -> list[str]:
-        file, local = self.frames[index][0]
-        return self._columns(file, local)
+        last, columns = self._last_columns
+        if last != index:
+            file, local = self.frames[index][0]
+            columns = self._columns(file, local)
+            self._last_columns = (index, columns)
+        return list(columns)
 
     def info(self, index: int) -> tuple:
-        parts = self.frames[index]
-        step, n_atoms, box, triclinic = self._info(*parts[0], index)
-        for file, local in parts[1:]:
-            n_atoms += self._info(file, local, index)[1]
-        return step, n_atoms, box.reshape(3, 3), triclinic
+        last, info = self._last_info
+        if last != index:
+            parts = self.frames[index]
+            step, n_atoms, box, triclinic = self._info(*parts[0], index)
+            for file, local in parts[1:]:
+                n_atoms += self._info(file, local, index)[1]
+            info = (step, n_atoms, box.reshape(3, 3), triclinic)
+            self._last_info = (index, info)
+        step, n_atoms, box, triclinic = info
+        return step, n_atoms, box.copy(), triclinic
 
     def read(self, index: int, cols: np.ndarray, dtype: np.dtype, out: np.ndarray) -> np.ndarray:
         "Columns of a frame, sorted by id"

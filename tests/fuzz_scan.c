@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 /*
-The SIMD row scanner against the scalar one: same rows, token starts and skip_lines results.
+The SIMD row scanner against the scalar one: same rows, token starts and skip_lines results. And
+next_tokens, which lists every token whatever its row, against the scalar one's tokens.
 Each buffer ends right before an unreadable page, so any overread crashes.
 
     tests/fuzz_scan [count]
@@ -119,6 +120,50 @@ static void check_buffer(const char* p, size_t len) {
     }
 }
 
+/* Batches of random sizes, dropped as next_batch does, with and without bytes past the end */
+static void check_tokens(const char* p, size_t len, size_t readable) {
+    if (len == 0 || p[len - 1] != '\n') return;     // What scan_row_scalar needs to see the end
+
+    static uint16_t starts[MAX_LEN + TOKENS_SLACK + CANARY];
+    tokens_t t;
+    tokens_init(&t, p, p + len, p + len + readable);
+    t.simd = below(4) != 0;
+
+    const char* q = p;
+    const char* end = p + len;
+    const char* token_end = p;
+    int more = 1;
+    while (more) {
+        drop_used(&t, starts);
+        int want = 1 + below(200);
+        int most = t.have > want ? t.have : want;
+        for (int k = 0; k < CANARY; k++) starts[most + TOKENS_SLACK + k] = 0xABCD;
+        next_tokens(&t, starts, want);
+        for (int k = 0; k < CANARY; k++) {
+            if (starts[most + TOKENS_SLACK + k] != 0xABCD) {
+                report("next_tokens writes past the slack", p, len, k);
+                return;
+            }
+        }
+
+        more = t.have >= want;
+        t.used = more ? 1 + below(t.have) : t.have;
+        for (int k = 0; k < t.used; k++) {
+            while (q < end && (is_ws(*q) || *q == '\n')) q++;
+            if (q == end || t.base + starts[k] != q) {
+                report("next_tokens", p, len, k);
+                return;
+            }
+            for (token_end = q; token_end < end && !is_ws(*token_end) && *token_end != '\n';) {
+                token_end++;
+            }
+            q = token_end;
+        }
+    }
+    while (q < end && (is_ws(*q) || *q == '\n')) q++;
+    if (q != end) report("next_tokens stops early", p, len, 0);
+}
+
 static void check_skip(const char* p, size_t len) {
     int64_t lines = 0;
     for (size_t k = 0; k < len; k++) lines += (p[k] == '\n');
@@ -179,6 +224,7 @@ static void check_classify(const char* p) {
     classify(p, &sep_b, &newline_b);
 
     if (sep_a != sep_b || newline_a != newline_b) report("classify", p, BLOCK, 0);
+    if (TJ_HAVE_SIMD && separators(p) != sep_a) report("separators", p, BLOCK, 0);
 }
 
 int main(int argc, char** argv) {
@@ -225,6 +271,7 @@ int main(int argc, char** argv) {
         if (len > 0 && below(2)) p[len - 1] = '\n';
 
         check_buffer(p, len);
+        check_tokens(p, len, below(2) ? 0 : (size_t) (guard - p) - len);
         check_skip(p, len);
         check_counted(p, len);
 
